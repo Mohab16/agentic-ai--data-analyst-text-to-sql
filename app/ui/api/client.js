@@ -126,10 +126,85 @@ export async function submitQuestion(question) {
   }
 }
 
+/**
+ * POST /answer/stream
+ * Streams real progress for one investigation, then the final answer.
+ *
+ * Emits one `progress` frame per finished step, then a `result` frame (or an
+ * `error` frame). If the server does not support streaming, `streamed` is false
+ * and the caller should fall back to `submitQuestion`.
+ *
+ * @param {string} question
+ * @param {{ onProgress?: (event: object) => void, onResult?: (data: any) => void, onError?: (message: string) => void }} handlers
+ * @returns {Promise<{ success: boolean, data?: any, error?: string, streamed: boolean }>}
+ */
+export async function answerStream(question, { onProgress, onResult, onError } = {}) {
+  let res;
+  try {
+    res = await fetch(`${API_BASE}/answer/stream`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ question }),
+    });
+  } catch (err) {
+    return { success: false, error: `Network error: ${err.message}`, streamed: false };
+  }
+
+  if (!res.ok || !res.body || typeof res.body.getReader !== 'function') {
+    return { success: false, error: `Stream unavailable (${res.status})`, streamed: false };
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let result = null;
+  let failure = null;
+
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      let sep;
+      while ((sep = buffer.indexOf('\n\n')) !== -1) {
+        const frame = buffer.slice(0, sep);
+        buffer = buffer.slice(sep + 2);
+        const line = frame.split('\n').find((entry) => entry.startsWith('data:'));
+        if (!line) continue;
+        let message;
+        try {
+          message = JSON.parse(line.slice(5).trim());
+        } catch (err) {
+          continue;
+        }
+        if (message.type === 'progress') {
+          if (onProgress) onProgress(message);
+        } else if (message.type === 'result') {
+          result = message.data;
+          if (onResult) onResult(message.data);
+        } else if (message.type === 'error') {
+          failure = message.message || 'The investigation failed.';
+          if (onError) onError(failure);
+        }
+      }
+    }
+  } catch (err) {
+    return { success: false, error: `Stream error: ${err.message}`, streamed: true };
+  } finally {
+    if (reader.releaseLock) reader.releaseLock();
+  }
+
+  if (failure) return { success: false, error: failure, streamed: true };
+  if (result) return { success: true, data: result, streamed: true };
+  return { success: false, error: 'Stream ended without a result.', streamed: true };
+}
+
 // ---------------------------------------------------------------------------
 // Plan (optional endpoint)
 // ---------------------------------------------------------------------------
-
 /**
  * POST /plan
  * One model call: question + schema in, plan out.

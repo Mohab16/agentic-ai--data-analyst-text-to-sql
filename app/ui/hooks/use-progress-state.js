@@ -4,27 +4,43 @@
  * Manages the 3-step progress indicator state (Plan → Execute → Answer).
  *
  * `stepStatus` is the single source of truth for what each step looks like:
- *   pending | active | done
- * `currentStep` is the step in progress (0..2); when the run finishes all
- * three steps are done and `currentStep` stays at 2.
+ *   pending | active | running | done | failed | skipped
+ * `stepMeta` carries the facts the trace reported for a finished step
+ *   ({ duration_ms, tokens_in, tokens_out, outcome, tool_calls, error }), so the
+ *   stepper can show real durations and token counts instead of a guess.
+ * `progressPct` is the fraction of steps that have actually completed, so the
+ * bar only reaches 33 / 67 / 100 when a step truly finished.
  */
 
 const STEP_COUNT = 3;
 
+/** Trace step id -> stepper index. */
+const STEP_INDEX = { plan: 0, investigate: 1, answer: 2 };
+
 const initialState = {
   currentStep: 0,
   stepStatus: ['active', 'pending', 'pending'],
+  stepMeta: [null, null, null],
   isRunning: false,
   progressPct: 33.33,
 };
 
-let state = { ...initialState, stepStatus: [...initialState.stepStatus] };
+function blankMeta() {
+  return [null, null, null];
+}
+
+let state = {
+  ...initialState,
+  stepStatus: [...initialState.stepStatus],
+  stepMeta: blankMeta(),
+};
 const subscribers = new Set();
 
 function getState() {
   return {
     ...state,
     stepStatus: [...state.stepStatus],
+    stepMeta: state.stepMeta.map((meta) => (meta ? { ...meta } : null)),
   };
 }
 
@@ -49,15 +65,19 @@ function statusesFor(step) {
   const statuses = [];
   for (let index = 0; index < STEP_COUNT; index += 1) {
     if (index < step) statuses.push('done');
-    else if (index === step) statuses.push('active');
+    else if (index === step) statuses.push('running');
     else statuses.push('pending');
   }
   return statuses;
 }
 
-function progressFor(currentStep, stepStatus) {
-  const allDone = stepStatus.every((status) => status === 'done');
-  return allDone ? 100 : ((currentStep + 1) / STEP_COUNT) * 100;
+function countDone(statuses) {
+  return statuses.filter((status) => status === 'done').length;
+}
+
+/** Percentage of steps that have actually completed. */
+function completedPct(statuses) {
+  return (countDone(statuses) / STEP_COUNT) * 100;
 }
 
 /** Make `step` the active step; earlier steps become done. */
@@ -74,7 +94,7 @@ function setCurrentStep(step) {
     ...state,
     currentStep: clamped,
     stepStatus,
-    progressPct: progressFor(clamped, stepStatus),
+    progressPct: completedPct(stepStatus),
   };
   notify();
 }
@@ -83,8 +103,7 @@ function setCurrentStep(step) {
  * Mark one step done.
  *
  * Marking the current step advances to the next one; marking the last step
- * leaves all three done. This used to be overwritten by a recompute, so
- * `setStepDone(2)` was a no-op.
+ * leaves all three done.
  */
 function setStepDone(stepIdx) {
   const index = clamp(stepIdx);
@@ -94,8 +113,8 @@ function setStepDone(stepIdx) {
   let currentStep = state.currentStep;
   if (index >= currentStep) {
     currentStep = Math.min(index + 1, STEP_COUNT - 1);
-    if (currentStep !== index) {
-      stepStatus[currentStep] = 'active';
+    if (currentStep !== index && stepStatus[currentStep] === 'pending') {
+      stepStatus[currentStep] = 'running';
     } else {
       stepStatus[index] = 'done';
     }
@@ -105,7 +124,68 @@ function setStepDone(stepIdx) {
     ...state,
     currentStep,
     stepStatus,
-    progressPct: progressFor(currentStep, stepStatus),
+    progressPct: completedPct(stepStatus),
+  };
+  notify();
+}
+
+/**
+ * Report the outcome of one step from a real trace event.
+ *
+ * A successful step turns done and the next becomes running; a failed step is
+ * marked failed and everything after it is skipped, so the stepper never shows
+ * "complete" for a run that broke.
+ */
+function completeStep(stepIdx, meta = null) {
+  const index = clamp(stepIdx);
+  const stepStatus = [...state.stepStatus];
+  const stepMeta = [...state.stepMeta];
+  const failed = Boolean(meta && (meta.outcome === 'error' || meta.error));
+  stepMeta[index] = meta ? { ...meta } : null;
+
+  if (failed) {
+    stepStatus[index] = 'failed';
+    for (let next = index + 1; next < STEP_COUNT; next += 1) {
+      if (stepStatus[next] !== 'done') stepStatus[next] = 'skipped';
+    }
+  } else {
+    stepStatus[index] = 'done';
+    if (index + 1 < STEP_COUNT && stepStatus[index + 1] === 'pending') {
+      stepStatus[index + 1] = 'running';
+    }
+  }
+
+  state = {
+    ...state,
+    currentStep: Math.min(index, STEP_COUNT - 1),
+    stepStatus,
+    stepMeta,
+    isRunning: !failed && countDone(stepStatus) < STEP_COUNT,
+    progressPct: completedPct(stepStatus),
+  };
+  notify();
+}
+
+/** Mark a step (and, implicitly, the run) as failed. */
+function failStep(stepIdx, message = '') {
+  const index = clamp(stepIdx);
+  const stepStatus = [...state.stepStatus];
+  const stepMeta = [...state.stepMeta];
+  stepStatus[index] = 'failed';
+  stepMeta[index] = {
+    ...(stepMeta[index] || {}),
+    error: message || (stepMeta[index] && stepMeta[index].error) || 'failed',
+  };
+  for (let next = index + 1; next < STEP_COUNT; next += 1) {
+    if (stepStatus[next] !== 'done') stepStatus[next] = 'skipped';
+  }
+  state = {
+    ...state,
+    currentStep: index,
+    stepStatus,
+    stepMeta,
+    isRunning: false,
+    progressPct: completedPct(stepStatus),
   };
   notify();
 }
@@ -113,12 +193,14 @@ function setStepDone(stepIdx) {
 /** Start (or stop) a run. Starting always resets to the Plan step. */
 function setRunning(running) {
   if (running) {
+    const stepStatus = statusesFor(0);
     state = {
       ...state,
       isRunning: true,
       currentStep: 0,
-      stepStatus: statusesFor(0),
-      progressPct: progressFor(0, statusesFor(0)),
+      stepStatus,
+      stepMeta: blankMeta(),
+      progressPct: completedPct(stepStatus),
     };
     notify();
     return;
@@ -146,11 +228,12 @@ function getProgressPct() {
   return state.progressPct;
 }
 
-/** Reset to the pre-run state (Plan active, Execute/Answer pending). */
+/** Reset to the pre-run state (Plan highlighted, Execute/Answer pending). */
 function reset() {
   state = {
     ...initialState,
     stepStatus: [...initialState.stepStatus],
+    stepMeta: blankMeta(),
   };
   notify();
 }
@@ -162,15 +245,22 @@ function update(stateDelta) {
     stepStatus: stateDelta.stepStatus
       ? [...stateDelta.stepStatus]
       : [...state.stepStatus],
+    stepMeta: stateDelta.stepMeta
+      ? stateDelta.stepMeta.map((meta) => (meta ? { ...meta } : null))
+      : state.stepMeta.map((meta) => (meta ? { ...meta } : null)),
   };
   notify();
 }
 
 export {
+  STEP_COUNT,
+  STEP_INDEX,
   getState,
   subscribe,
   setCurrentStep,
   setStepDone,
+  completeStep,
+  failStep,
   setRunning,
   finish,
   getProgressPct,

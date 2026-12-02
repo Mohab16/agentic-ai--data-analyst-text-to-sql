@@ -31,8 +31,8 @@ let currentView = 'workbench';
 /* eslint-disable no-unused-vars */
 import { subscribe, init as initViewState } from './hooks/use-view-state.js';
 import { subscribe as subscribeQuery, setQuestion } from './hooks/use-query-state.js';
-import { subscribe as subscribeProgress, setRunning, finish as finishProgress, reset as resetProgress } from './hooks/use-progress-state.js';
-import { submitQuestion, incrementApiInFlight, decrementApiInFlight } from './api/client.js';
+import { subscribe as subscribeProgress, setRunning, finish as finishProgress, reset as resetProgress, completeStep as completeProgressStep, failStep as failProgressStep, getState as getProgressState, STEP_INDEX } from './hooks/use-progress-state.js';
+import { submitQuestion, answerStream, incrementApiInFlight, decrementApiInFlight } from './api/client.js';
 import { initWorkbenchPage, switchView, resetWorkbench, switchWorkbenchTab, switchToTraces, renderAnswerFromResponse, showEmptyState, showAnswerBody } from './components/pages/workbench.v2.js';
 import { initTracesPage, loadTraceList as loadTracesPage, toggleStepCard, toggleRawJson, filterTraces, selectTrace, refreshTraceList } from './components/pages/traces.js';
 import { initNavigation } from './components/pages/navigation.js';
@@ -67,6 +67,37 @@ async function onNavigateToTraces() {
   }
   // If initialization already completed, just reload the list
   return loadTracesPage();
+}
+
+/** Format a step duration for the stepper ("820ms", "12.4s"). */
+function formatStepDuration(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return '';
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+/** Compact token count ("0", "900", "4.1k"). */
+function formatStepTokens(value) {
+  const n = Number(value) || 0;
+  if (n < 1000) return String(n);
+  return `${(n / 1000).toFixed(1)}k`;
+}
+
+/** The small line under a step label, built from the real trace event. */
+function stepMetaText(status, meta) {
+  if (status === 'running') return 'running…';
+  if (status === 'failed') return 'failed';
+  if (status === 'skipped') return 'skipped';
+  if (status !== 'done' || !meta) return '';
+  const parts = [];
+  const duration = formatStepDuration(meta.duration_ms);
+  if (duration) parts.push(duration);
+  const tokensIn = Number(meta.tokens_in) || 0;
+  const tokensOut = Number(meta.tokens_out) || 0;
+  if (tokensIn || tokensOut) {
+    parts.push(`${formatStepTokens(tokensIn)}→${formatStepTokens(tokensOut)} tok`);
+  }
+  return parts.join(' · ');
 }
 
 /**
@@ -105,48 +136,75 @@ function initAppState() {
     }
   });
 
-  // Progress state management. `stepStatus` is the source of truth, so the
-  // final Answer step can actually render as done.
+  // Progress state management. `stepStatus` and `stepMeta` come from the real
+  // per-step trace events, so the stepper reflects the run instead of guessing.
   subscribeProgress((state) => {
     const steps = document.querySelectorAll('.wb-progress-step');
     const statuses = state.stepStatus || [];
+    const metas = state.stepMeta || [];
+
     steps.forEach((step, index) => {
-      step.classList.remove('active', 'running', 'done');
       const status = statuses[index] || 'pending';
-      if (status === 'done') {
-        step.classList.add('done');
-      } else if (status === 'active' || status === 'running') {
-        step.classList.add('active');
+      step.classList.remove('active', 'running', 'done', 'failed', 'skipped');
+      if (status === 'running' || status === 'active') step.classList.add('active');
+      if (status === 'running') step.classList.add('running');
+      if (status === 'done' || status === 'failed' || status === 'skipped') {
+        step.classList.add(status);
       }
+
       const num = step.querySelector('.wb-step-num');
       if (num) {
-        num.textContent = status === 'done' ? '✓' : String(index + 1);
-        num.style.fontSize = status === 'done' ? '0.65rem' : '';
+        if (status === 'done') {
+          num.textContent = '✓';
+          num.style.fontSize = '0.72rem';
+        } else if (status === 'failed') {
+          num.textContent = '!';
+          num.style.fontSize = '0.8rem';
+        } else if (status === 'skipped') {
+          num.textContent = '–';
+          num.style.fontSize = '0.8rem';
+        } else {
+          num.textContent = String(index + 1);
+          num.style.fontSize = '';
+        }
       }
-      step.setAttribute('aria-current', status === 'active' ? 'step' : 'false');
-    });
 
-    const fill = $('#progress-fill');
-    if (fill) {
-      const pct = state.progressPct ?? ((state.currentStep + 1) / 3) * 100;
-      fill.style.width = pct + '%';
-    }
+      let metaEl = step.querySelector('.wb-step-meta');
+      if (!metaEl) {
+        metaEl = document.createElement('span');
+        metaEl.className = 'wb-step-meta';
+        const copy = step.querySelector('.wb-step-copy') || step;
+        copy.appendChild(metaEl);
+      }
+      metaEl.textContent = stepMetaText(status, metas[index]);
+
+      step.setAttribute(
+        'aria-current',
+        status === 'running' || status === 'active' ? 'step' : 'false',
+      );
+    });
 
     const progressBar = $('#progress-steps');
     if (progressBar) {
-      progressBar.setAttribute('aria-valuenow', state.currentStep + 1);
+      const done = statuses.filter((value) => value === 'done').length;
+      progressBar.classList.toggle('is-running', Boolean(state.isRunning));
+      progressBar.setAttribute('aria-valuenow', String(done));
     }
 
     const status = document.getElementById('progress-status');
     if (status) {
       const labels = ['Plan', 'Execute', 'Answer'];
-      const allDone =
-        statuses.length === 3 && statuses.every((value) => value === 'done');
-      if (allDone) {
+      const done = statuses.filter((value) => value === 'done').length;
+      const failedAt = statuses.indexOf('failed');
+      const runningAt = statuses.indexOf('running');
+      if (failedAt !== -1) {
+        status.textContent = 'Failed';
+        status.dataset.state = 'failed';
+      } else if (done === 3) {
         status.textContent = 'Complete';
         status.dataset.state = 'complete';
       } else if (state.isRunning) {
-        status.textContent = `Running · ${labels[state.currentStep] || 'Plan'}`;
+        status.textContent = `Running · ${labels[runningAt === -1 ? state.currentStep : runningAt] || 'Plan'}`;
         status.dataset.state = 'running';
       } else {
         status.textContent = 'Ready';
@@ -212,22 +270,71 @@ async function handleInvestigate(event) {
     resetProgress();
     setRunning(true);
 
-    // Submit the question via the API client
-    const result = await submitQuestion(question);
+    let finalData = null;
+    let streamError = null;
 
-    if (result.success) {
-      // A completed run marks all three steps done and fills the bar.
-      finishProgress();
+    // Stream the run so the stepper advances when each step truly finishes.
+    // Falls back to the blocking endpoint if streaming is unavailable.
+    const stream = await answerStream(question, {
+      onProgress: (event) => {
+        const index = STEP_INDEX[event.step_id];
+        if (index === undefined) return;
+        completeProgressStep(index, {
+          duration_ms: event.duration_ms,
+          tokens_in: event.tokens_in,
+          tokens_out: event.tokens_out,
+          outcome: event.outcome,
+          tool_calls: event.tool_calls,
+          error: event.error,
+        });
+      },
+      onResult: (data) => {
+        finalData = data;
+      },
+      onError: (message) => {
+        streamError = message;
+      },
+    });
 
-      // Render the answer using modular implementation
-      renderAnswerFromResponse(result.data);
+    if (stream.streamed) {
+      if (stream.success && finalData) {
+        // The answer step finished: mark every step done and fill the bar.
+        finishProgress();
+        renderAnswerFromResponse(finalData);
+      } else {
+        // Keep the failure visible on the stepper, reset the results area.
+        const statuses = getProgressState().stepStatus;
+        let failedIndex = statuses.indexOf('failed');
+        if (failedIndex === -1) failedIndex = statuses.indexOf('running');
+        if (failedIndex === -1) {
+          failedIndex = Math.min(
+            statuses.filter((value) => value === 'done').length,
+            2,
+          );
+        }
+        const message = streamError || stream.error || '';
+        resetWorkbench();
+        failProgressStep(failedIndex, message);
+        showToast(message || 'An investigation failed. Please try again.', {
+          type: 'error',
+          title: 'Investigation failed',
+          timeout: 10000,
+        });
+      }
     } else {
-      showToast(result.error || 'An investigation failed. Please try again.', {
-        type: 'error',
-        title: 'Investigation failed',
-        timeout: 10000,
-      });
-      resetWorkbench();
+      // Streaming endpoint unavailable — use the blocking request instead.
+      const result = await submitQuestion(question);
+      if (result.success) {
+        finishProgress();
+        renderAnswerFromResponse(result.data);
+      } else {
+        showToast(result.error || 'An investigation failed. Please try again.', {
+          type: 'error',
+          title: 'Investigation failed',
+          timeout: 10000,
+        });
+        resetWorkbench();
+      }
     }
   } catch (err) {
     console.error('[handleInvestigate] Error:', err);

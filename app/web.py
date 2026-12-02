@@ -10,10 +10,11 @@ composition root, and returns JSON. No HTML, no UI affordances, no prompts.
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import RedirectResponse
+from fastapi.responses import RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -159,6 +160,33 @@ async def get_trace(task_id: str):
     return content
 
 
+def _answer_payload(outcome: Any, question: str, settings: Settings) -> dict[str, Any]:
+    """Shape a run outcome into the AnswerResponse body (shared by both routes)."""
+    plan = outcome.artifacts.get("plan")
+    investigation = outcome.artifacts.get("investigate")
+    answer = outcome.artifacts.get("answer")
+
+    def _tokens(field: str) -> int:
+        return sum(
+            getattr(result, field, 0)
+            for result in [plan, investigation, answer]
+            if result is not None
+        )
+
+    return {
+        "task_id": outcome.state.task_id,
+        "question": question,
+        "plan": to_dict(plan.data) if plan and plan.data else None,
+        "investigation": (
+            to_dict(investigation.data) if investigation and investigation.data else None
+        ),
+        "answer": to_dict(answer.data) if answer and answer.data else None,
+        "tokens_in": _tokens("tokens_in"),
+        "tokens_out": _tokens("tokens_out"),
+        "settings": settings.public_config(),
+    }
+
+
 @app.post("/answer", response_model=AnswerResponse)
 async def answer_question(request: QuestionRequest) -> AnswerResponse:
     """Full workflow: plan, investigate, and answer.
@@ -167,7 +195,6 @@ async def answer_question(request: QuestionRequest) -> AnswerResponse:
     and writes a business answer. All evidence is cited.
     """
     settings = _get_settings()
-    loop = asyncio.get_running_loop()
 
     try:
         # Run the blocking call in a thread (13.8): never block the event loop
@@ -189,26 +216,66 @@ async def answer_question(request: QuestionRequest) -> AnswerResponse:
             },
         )
 
-    plan = outcome.artifacts.get("plan")
-    investigation = outcome.artifacts.get("investigate")
-    answer = outcome.artifacts.get("answer")
+    return AnswerResponse(**_answer_payload(outcome, request.question, settings))
 
-    def _tokens(field: str) -> int:
-        return sum(
-            getattr(result, field, 0)
-            for result in [plan, investigation, answer]
-            if result is not None
+
+def _sse(item: dict[str, Any]) -> str:
+    """One Server-Sent Events frame carrying a JSON object."""
+    return f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
+
+
+@app.post("/answer/stream")
+async def answer_question_stream(request: QuestionRequest) -> StreamingResponse:
+    """Same workflow as `/answer`, but streamed.
+
+    Emits one ``progress`` frame per completed step (the fields the trace
+    records: step id, agent, duration, tokens, outcome), then a final ``result``
+    frame with the full answer, or an ``error`` frame. The UI uses these to make
+    the stepper track the run instead of guessing.
+    """
+    settings = _get_settings()
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+    def on_event(event: dict[str, Any]) -> None:
+        # Called from the worker thread, so hop back onto the event loop.
+        loop.call_soon_threadsafe(queue.put_nowait, {"type": "progress", **event})
+
+    async def produce() -> None:
+        try:
+            outcome = await asyncio.to_thread(
+                wire.answer_question, settings, request.question, on_event
+            )
+        except Exception as exc:  # noqa: BLE001 - surfaced to the client
+            await queue.put({"type": "error", "message": str(exc)})
+            return
+        if outcome.state.status != "done":
+            await queue.put(
+                {"type": "error", "message": outcome.state.error or outcome.state.status}
+            )
+            return
+        await queue.put(
+            {"type": "result", "data": _answer_payload(outcome, request.question, settings)}
         )
 
-    return AnswerResponse(
-        task_id=state.task_id,
-        question=request.question,
-        plan=to_dict(plan.data) if plan and plan.data else None,
-        investigation=to_dict(investigation.data) if investigation and investigation.data else None,
-        answer=to_dict(answer.data) if answer and answer.data else None,
-        tokens_in=_tokens("tokens_in"),
-        tokens_out=_tokens("tokens_out"),
-        settings=settings.public_config(),
+    producer = asyncio.create_task(produce())
+
+    async def stream():
+        try:
+            while True:
+                item = await queue.get()
+                yield _sse(item)
+                if item["type"] in ("result", "error"):
+                    break
+        finally:
+            # Client disconnected or we finished: stop waiting on the producer.
+            if not producer.done():
+                producer.cancel()
+
+    return StreamingResponse(
+        stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
 
 

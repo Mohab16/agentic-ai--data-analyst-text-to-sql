@@ -150,27 +150,6 @@
   color: var(--text-2);
 }
 
-.wb-progress-line {
-  height: 4px;
-  margin-top: 16px;
-  overflow: hidden;
-  border-radius: var(--radius-pill);
-  background: var(--surface-2);
-}
-
-.wb-progress-fill {
-  width: 33.33%;
-  height: 100%;
-  border-radius: var(--radius-pill);
-  background: var(--accent);
-  transition: width var(--transition-slow), background var(--transition-base);
-}
-
-.wb-progress-status[data-state="complete"] + .wb-progress-body .wb-progress-fill,
-.wb-progress-body:has(.wb-progress-step.done:last-child) .wb-progress-fill {
-  background: var(--success);
-}
-
 @media (max-width: 720px) {
   .wb-progress-card {
     padding: 14px;
@@ -187,5 +166,92 @@
 
   .wb-step-desc {
     white-space: normal;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+ * Live run state: each step reports its own real outcome from the trace.
+ * ------------------------------------------------------------------------- */
+
+/* The small second line: real duration + token counts, or running/failed. */
+.wb-step-meta {
+  margin-top: 1px;
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wb-progress-step.running .wb-step-meta {
+  color: var(--accent);
+}
+
+.wb-progress-step.failed .wb-step-meta {
+  color: var(--danger);
+}
+
+/* Running node: a spinning ring in place of the number. */
+.wb-progress-step.running .wb-step-node {
+  position: relative;
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  color: var(--accent);
+  box-shadow: 0 0 0 4px var(--accent-soft);
+}
+
+.wb-progress-step.running .wb-step-num {
+  opacity: 0;
+}
+
+.wb-progress-step.running .wb-step-node::after {
+  content: "";
+  position: absolute;
+  inset: 7px;
+  border: 2px solid var(--accent);
+  border-top-color: transparent;
+  border-radius: 50%;
+  animation: wb-step-spin 0.8s linear infinite;
+}
+
+@keyframes wb-step-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Failed step. */
+.wb-progress-step.failed .wb-step-node {
+  background: var(--danger-soft);
+  border-color: transparent;
+  color: var(--danger);
+}
+
+.wb-progress-step.failed .wb-step-label {
+  color: var(--danger);
+}
+
+/* Steps that never ran because an earlier one failed. */
+.wb-progress-step.skipped {
+  opacity: 0.5;
+}
+
+.wb-progress-step.skipped .wb-step-node {
+  border-style: dashed;
+}
+
+.wb-progress-status[data-state="failed"] {
+  color: var(--danger);
+}
+
+.wb-progress-status[data-state="failed"]::before {
+  background: var(--danger);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wb-progress-step.running .wb-step-node::after {
+    animation: none;
   }
 }

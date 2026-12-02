@@ -64,9 +64,10 @@ answer       reporter      + report                 -> FinalAnswer (prose + evid
 
 The UI is plain ES modules + CSS — no framework, no build step.
 
-- **Workbench** — a question composer with preset prompts, a three-step progress
-  stepper, a prose answer with confidence, finding cards that cite SQL, and
-  collapsible assumptions/limitations.
+- **Workbench** — a question composer with preset prompts, a live three-step
+  progress stepper driven by real per-step events (status, duration and tokens
+  as each step finishes), a prose answer with confidence, finding cards that
+  cite SQL, and collapsible assumptions/limitations.
 - **Evidence** — Plan, SQL Queries, and Checks tabs. SQL cards show the guarded
   statement, a bounded sample table, and an inline-SVG chart drawn from the real
   result columns when the shape is unambiguous.
@@ -231,6 +232,7 @@ Swagger UI at `/docs`):
 | `POST` | `/answer` | `{"question": "..."}` | plan + investigation + prose answer |
 | `POST` | `/plan` | `{"question": "..."}` | validated `InvestigationPlan` only |
 | `POST` | `/investigate` | `{"question": "..."}` | `InvestigationReport` (queries + findings) |
+| `POST` | `/answer/stream` | `{"question": "..."}` | SSE: one `progress` event per finished step, then the answer |
 | `GET` | `/traces` | — | list of stored runs (newest first) |
 | `GET` | `/traces/{task_id}` | — | the step events for one run |
 | `GET` | `/ui/` | — | the web application |

@@ -9,13 +9,15 @@ to construct, in one place.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from agents.investigator import make_investigator
 from agents.planner import make_planner
 from agents.reporter import make_reporter
 from core.config import Settings
 from core.orchestrator import AgentFn, RunOutcome, build_plan, execute, select_steps
-from core.trace import TraceStore
-from core.types import AgentResult, ToolError, new_task_id
+from core.trace import TraceSink, TraceStore
+from core.types import AgentResult, ToolError, new_task_id, to_dict
 from db.base import Database, QueryResult
 from db.factory import build_database
 from llm.base import LLMClient
@@ -90,8 +92,31 @@ def build_agents(settings: Settings, database: Database) -> dict[str, AgentFn]:
     }
 
 
+class _ForwardingSink:
+    """Wraps a trace store so each step event is also handed to a listener.
+
+    The orchestrator emits one event per step; forwarding them is what lets the
+    web layer report real progress instead of guessing. A listener that raises
+    must never break a run, so its failures are swallowed.
+    """
+
+    def __init__(self, store: TraceSink, on_event: Callable[[dict], None]) -> None:
+        self._store = store
+        self._on_event = on_event
+
+    def emit(self, event) -> None:  # noqa: ANN001 - TraceEvent from core.types
+        self._store.emit(event)
+        try:
+            self._on_event(to_dict(event))
+        except Exception:  # noqa: BLE001 - a listener must never break the run
+            pass
+
+
 def _run(
-    settings: Settings, question: str, step_ids: tuple[str, ...]
+    settings: Settings,
+    question: str,
+    step_ids: tuple[str, ...],
+    on_event: Callable[[dict], None] | None = None,
 ) -> RunOutcome:
     """Run the named steps of the fixed workflow, on one task and one trace."""
     database = open_database(settings)
@@ -103,11 +128,13 @@ def _run(
         plan = select_steps(
             build_plan(new_task_id(), max_steps=settings.max_steps), step_ids
         )
+        store = TraceStore.from_settings(settings)
+        sink: TraceSink = store if on_event is None else _ForwardingSink(store, on_event)
         return execute(
             plan,
             build_agents(settings, database),
             settings,
-            TraceStore.from_settings(settings),
+            sink,
             artifacts,
         )
     finally:
@@ -133,6 +160,17 @@ def investigate_question(settings: Settings, question: str) -> RunOutcome:
     return _run(settings, question, ("plan", "investigate"))
 
 
-def answer_question(settings: Settings, question: str) -> RunOutcome:
-    """The whole workflow: plan, investigate, report."""
-    return _run(settings, question, ("plan", "investigate", "answer"))
+def answer_question(
+    settings: Settings,
+    question: str,
+    on_event: Callable[[dict], None] | None = None,
+) -> RunOutcome:
+    """The whole workflow: plan, investigate, report.
+
+    When ``on_event`` is given it receives one dict per completed step (the same
+    fields the trace records), which is how the streaming endpoint reports real
+    progress.
+    """
+    return _run(
+        settings, question, ("plan", "investigate", "answer"), on_event=on_event
+    )
