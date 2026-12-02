@@ -9,7 +9,7 @@ from __future__ import annotations
 import pytest
 
 from core.config import Settings
-from db.base import Database
+from db.base import Database, QueryResult
 from db.factory import build_database
 from llm.base import ToolCall
 from tools.registry import ToolOutcome, Toolset, build_toolset
@@ -262,3 +262,19 @@ def test_records_keep_execution_order(toolset: Toolset) -> None:
     toolset.call(call("execute_sql", {"sql": "SELECT 2 AS b"}))
 
     assert [record.id for record in toolset.records] == ["q_001", "err_001", "q_002"]
+
+
+def test_numbers_by_query_accepts_decimal_numeric_values(toolset: Toolset) -> None:
+    """PostgreSQL NUMERIC arrives as Decimal; it must still be citable evidence."""
+    from decimal import Decimal
+
+    toolset._results["q_dec"] = QueryResult(
+        query_id="q_dec",
+        sql="SELECT amount, rate, bad, flag, label FROM t",
+        columns=("amount", "rate", "bad", "flag", "label"),
+        rows=((Decimal("123.45"), Decimal("0.0213"), Decimal("NaN"), True, "x"),),
+        duration_ms=1,
+    )
+
+    numbers = toolset.numbers_by_query()
+    assert numbers["q_dec"] == (123.45, 0.0213)

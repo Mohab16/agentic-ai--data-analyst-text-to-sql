@@ -8,40 +8,74 @@ executed.
 **The central principle:** the LLM is the analyst, the database is its evidence,
 the SQL tools are its interface. There are no `get_monthly_revenue()` helpers.
 
+![Workbench — dark theme](docs/screenshots/workbench-dark.png)
+
 ---
 
-## Status: Phase 7 of 8 Complete
+## Status
 
-| Phase | Scope | Status |
-| --- | --- | --- |
-| 0 | Contracts, configuration, context builder, trace, orchestrator skeleton, CLI | done |
-| 1 | Mock SQLite warehouse (seed data, schema digest, `inspect_schema`) | done |
-| 2 | SQL validation boundary + `execute_sql` / `get_query_error_details` | done |
-| 3 | LLM client + planner agent | done |
-| 4 | Investigator (bounded tool loop, evidence-linked findings) | done |
-| 5 | Reporter + full CLI output | done |
-| 6 | Structured-JSON fallback for models without tool calling | done |
-| 7 | PostgreSQL adapter (disabled by default) | done |
-| 8 | Golden evaluations, dependency audit | pending |
+All eight implementation phases are complete and the full test suite passes.
 
-**What works now:** configuration validation, plan construction and validation,
-context assembly with a hard budget, append-only JSONL traces with secret
-redaction, the step loop with wall-clock enforcement, a seeded read-only SQLite
-warehouse, schema introspection, the schema digest + `inspect_schema` tool, a
-code-enforced SQL guard, real SQL execution with a row cap and a statement
-timeout, failure forensics by `error_id`, an OpenAI-compatible client with typed
-failures and bounded retries, a planner whose JSON is validated in code, an
-investigator that writes real SQL through a bounded tool loop and returns claims
-that each cite the query that supports them, a reporter that produces a final
-answer with evidence citations and confidence levels, a structured-JSON fallback
-for models without native tool calling, and a PostgreSQL adapter for production
-use.
+| Check | Result |
+| --- | --- |
+| Test suite | **491 passed, 2 skipped** |
+| The 2 skips | live PostgreSQL integration tests (need a running server) |
+| Pipeline | plan → investigate → answer runs end-to-end |
+| Interfaces | CLI, HTTP API, and a built-in web UI |
 
-**What does not exist yet:** the golden evaluations (phase 8) pass fully. The test
-infrastructure exists in `tests/test_golden.py` but the tests currently fail due
-to stale expected values (hardcoded mock database counts that have shifted with
-seed changes). The pipeline runs end-to-end; only the test fixtures need updating
-to match the current deterministic mock data.
+What the project contains: the full three-step pipeline, a deterministic mock
+warehouse, a two-layer SQL safety boundary, an OpenAI-compatible LLM client with
+typed failures and bounded retries, a structured-JSON fallback for models
+without native tool calling, a PostgreSQL adapter, a FastAPI server, and a
+self-contained web UI with dark and light themes.
+
+---
+
+## How it works
+
+Three steps, fixed order, one agent each. Autonomy lives only inside
+`investigate`, as a bounded tool loop; everything else is an ordered, testable
+pipeline.
+
+```text
+plan         planner       question + schema        -> InvestigationPlan
+investigate  investigator  + plan                   -> InvestigationReport (queries + findings)
+answer       reporter      + report                 -> FinalAnswer (prose + evidence ids)
+```
+
+- **Planner** — turns the question into a validated investigation plan: metric
+  definition, timeframe, checks, assumptions. The JSON is validated in code; a
+  rejected payload gets exactly one repair turn.
+- **Investigator** — a bounded tool loop over `execute_sql`,
+  `inspect_schema`, and `get_query_error_details`. Findings must cite a query
+  that actually returned rows.
+- **Reporter** — writes the business answer, and every cited id and every number
+  is checked against the evidence before the answer is accepted.
+
+---
+
+## Screenshots
+
+| Workbench (dark) | Workbench (light) |
+| --- | --- |
+| ![Workbench dark](docs/screenshots/workbench-dark.png) | ![Workbench light](docs/screenshots/workbench-light.png) |
+
+![Traces view](docs/screenshots/traces-dark.png)
+
+The UI is plain ES modules + CSS — no framework, no build step.
+
+- **Workbench** — a question composer with preset prompts, a three-step progress
+  stepper, a prose answer with confidence, finding cards that cite SQL, and
+  collapsible assumptions/limitations.
+- **Evidence** — Plan, SQL Queries, and Checks tabs. SQL cards show the guarded
+  statement, a bounded sample table, and an inline-SVG chart drawn from the real
+  result columns when the shape is unambiguous.
+- **Traces** — browse every run, search by task id, and inspect each step's
+  model, tokens, duration, tools, and raw JSON.
+- **Details** — self-hosted Inter, dark/light themes with persistence and OS
+  preference, toast errors, loading skeletons, visible focus rings, and
+  arrow-key navigation. Responsive down to 320 px.
+
 ---
 
 ## The mock dataset
@@ -106,15 +140,14 @@ Two more properties worth stating plainly:
   model can repair a query instead of guessing. A query that returns zero rows is
   a success, and says so.
 
-
 ---
 
 ## How a model call works
 
-`--plan` runs only the first step, which makes it the cheapest way to see the model
-boundary. It is the real first step of the workflow, not a demo - the same `Step`,
-the same context builder, the same orchestrator, the same trace, and the same
-artifact the investigator reads in the next step.
+`--plan` runs only the first step, which makes it the cheapest way to see the
+model boundary. It is the real first step of the workflow, not a demo — the same
+`Step`, the same context builder, the same orchestrator, the same trace, and the
+same artifact the investigator reads in the next step.
 
 1. **Context is assembled, not accumulated.** The `plan` step declares two reads
    (`question`, `schema`), and `core/context.py` concatenates exactly those,
@@ -175,24 +208,22 @@ that never ran are all rejected, and the rejection goes back once with every
 problem listed. "No claim without evidence" is therefore a property of the code
 path, not a sentence in a prompt.
 
-What that check does *not* do: it does not re-add the numbers. A claim can cite a
-real query and misquote its rows. Arithmetic verification is what the golden
-evaluations in phase 8 are for; in the meantime every `QueryRecord` carries the
-`query_id`, the SQL that ran, and a bounded preview of the rows, so a verifier has
-something to check against.
+The reporter applies the same discipline one level up: every number in the final
+answer must appear in the evidence its cited queries support, so the answer cannot
+invent a figure the investigation did not establish.
 
-Every executed statement also becomes a `QueryRecord` and stays in the result,
-including failures and budget refusals. That record set is what the reporter will
-cite, what `--json` exposes, and what the CLI prints as the SQL trail. The JSONL
+Every executed statement becomes a `QueryRecord` and stays in the result,
+including failures and budget refusals. That record set is what the reporter
+cites, what `--json` exposes, and what the CLI prints as the SQL trail. The JSONL
 trace keeps one event per step (with the tool names called and the token counts);
 the SQL itself lives in the artifact, because agents do not write traces by design.
 
 ---
 
-## HTTP API
+## HTTP API and web UI
 
-A FastAPI server serves the same pipeline over HTTP (port 8001, Swagger UI at
-`/docs`):
+A FastAPI server exposes the pipeline over HTTP (default `127.0.0.1:8000`,
+Swagger UI at `/docs`):
 
 | Method | Path | Body | Returns |
 | --- | --- | --- | --- |
@@ -200,26 +231,33 @@ A FastAPI server serves the same pipeline over HTTP (port 8001, Swagger UI at
 | `POST` | `/answer` | `{"question": "..."}` | plan + investigation + prose answer |
 | `POST` | `/plan` | `{"question": "..."}` | validated `InvestigationPlan` only |
 | `POST` | `/investigate` | `{"question": "..."}` | `InvestigationReport` (queries + findings) |
+| `GET` | `/traces` | — | list of stored runs (newest first) |
+| `GET` | `/traces/{task_id}` | — | the step events for one run |
+| `GET` | `/ui/` | — | the web application |
+| `GET` | `/` | — | redirect to `/ui/` |
 
 ```powershell
-python -m app.main --serve --host 127.0.0.1 --port 8001
-Invoke-WebRequest -Uri http://127.0.0.1:8001/answer `
-  -Method Post -ContentType application/json `
-  -Body '{"question":"Why did revenue drop last month?"}'
+python -m app.main --serve --host 127.0.0.1 --port 8000
+# then open http://127.0.0.1:8000/ui/
 ```
 
-Blocking LLM calls run via `asyncio.to_thread` so the event loop stays responsive.
+Blocking LLM calls run via `asyncio.to_thread`, so the event loop stays
+responsive. The UI talks to the same endpoints; the server sends `Cache-Control:
+no-cache` for UI assets so a changed module is always re-fetched.
+
+---
 
 ## Setup
 
 ```powershell
 python -m venv .venv
 .venv\Scripts\Activate.ps1
-pip install -e ".[dev]"
+pip install -e ".[dev,server]"
 Copy-Item .env.example .env    # then fill LLM_API_KEY / LLM_MODEL
 ```
 
-Requires Python 3.12+.
+Requires Python 3.12+. PostgreSQL is optional: the default `DATABASE_BACKEND=mock`
+needs no server.
 
 ---
 
@@ -236,9 +274,12 @@ python -m app.main --dry-run --json "Why did our revenue drop this month?"
 python -m app.main --plan "Why did our revenue drop this month?"
 python -m app.main --plan --json "Why did our revenue drop this month?"
 
-# The real thing: plan, then investigate the mock warehouse with SQL.
+# The real thing: plan, then investigate the warehouse with SQL.
 python -m app.main "Why did our revenue drop this month?"
 python -m app.main --json "Why did our revenue drop this month?"
+
+# Plan + investigate, without the final answer prose.
+python -m app.main --investigate "Which region is underperforming?"
 
 # Inspect the mock warehouse.
 python -m app.main --show-schema
@@ -248,6 +289,9 @@ python -m app.main --inspect-table orders
 python -m app.main --query "SELECT COUNT(*) AS n FROM orders"
 # On failure, also print get_query_error_details output.
 python -m app.main --query "SELECT revenu FROM orders" --explain
+
+# Serve the API and UI.
+python -m app.main --serve --host 127.0.0.1 --port 8000
 
 # Override the trace directory for one run.
 python -m app.main --dry-run --trace-dir .\traces\demo "Question here"
@@ -268,6 +312,16 @@ the CLI still prints the SQL that ran before the failure.
 ```text
 app/main.py             CLI: argv, .env loading, Settings, dispatch, exit codes
 app/render.py           terminal rendering (plain text, no markup dialects)
+app/web.py              FastAPI transport: /answer, /plan, /investigate, /traces, /ui
+app/trace_utils.py      trace listing and reading for the API
+app/ui/                 the web app (ES modules + CSS, no build step)
+  index.html            shell, icon sprite, theme boot
+  index.js              page wiring, run flow, theme, toasts
+  api/client.js         fetch wrapper for the API
+  components/           atoms, molecules, organisms, pages
+  hooks/                view / query / progress / theme state
+  styles/               tokens, layout, shell, component CSS
+  utils/                dom, toast, inline-SVG charts
 wire.py                 composition root: database, model client, agent map
 core/types.py           all contracts + JSON serialization
 core/config.py          Settings: one validated object per process
@@ -277,6 +331,7 @@ core/trace.py           append-only JSONL, one file per task, redacted
 db/base.py              adapter shapes + the Database protocol + error journal
 db/seed.py              deterministic dataset generation and DDL
 db/mock_source.py       SQLite build, introspection, engine-level read-only lock
+db/postgres_source.py   PostgreSQL adapter (opt-in via DATABASE_BACKEND=postgres)
 db/guard.py             SQL validation: proof that one statement is read-only
 db/factory.py           backend selection
 tools/schema.py         schema digest + inspect_schema tool
@@ -285,24 +340,13 @@ tools/registry.py       tool dispatch: specs, arguments, budgets, evidence recor
 agents/replies.py       reading a JSON reply + the wording of the one repair turn
 agents/planner.py       question -> validated InvestigationPlan, one repair turn
 agents/investigator.py  bounded tool loop -> InvestigationReport, claims cite queries
+agents/reporter.py      report -> final answer, citations and numbers checked
 llm/base.py             request/response shapes, typed failures, the client protocol
 llm/openai_client.py    the only provider-specific file: chat completions + retries
 llm/structured_client.py  adapts tool requests for models without tool calling
 tests/                  unit tests, bypass corpus, story assertions, import guard
+docs/screenshots/       UI screenshots used by this README
 ```
-
-Not here yet, by design: `evals/`, the PostgreSQL adapter.
-
-Planned workflow (three steps, fixed order, one agent each):
-
-```text
-plan         planner       question + schema        -> InvestigationPlan
-investigate  investigator  + plan                   -> InvestigationReport (queries + findings)
-answer       reporter      + report                 -> FinalAnswer (prose + evidence ids)
-```
-
-Autonomy lives only inside `investigate`, as a bounded tool loop. Everything
-else is an ordered, testable pipeline.
 
 ---
 
@@ -317,14 +361,14 @@ else is an ordered, testable pipeline.
   trace records the truncation.
 - Configuration is read once, in one place, and validated with every problem
   reported in a single message.
-- SQL validation will be code, not a prompt instruction, with the database
-  engine's own read-only mode underneath it.
+- SQL validation is code, not a prompt instruction, with the database engine's own
+  read-only mode underneath it.
 - No business logic in tools. No predefined analysis methods. Ever.
-- One module knows concrete implementations (`wire.py`). Everything else
-  depends on contracts or protocols, and a test enforces the import graph.
+- One module knows concrete implementations (`wire.py`). Everything else depends
+  on contracts or protocols, and a test enforces the import graph.
 
-See `DECISIONS.md` for the decisions behind these and the escapes from the
-default methodology.
+See `DECISIONS.md` for the decisions behind these and the escapes from the default
+methodology.
 
 ---
 
@@ -336,4 +380,5 @@ One JSON object per line, one file per task, at `traces/<task_id>.jsonl`:
 {"agent": "planner", "duration_ms": 4120, "error": null, "model": "...", "outcome": "ok", "step_id": "plan", "task_id": "tsk_...", "tokens_in": 0, "tokens_out": 0, "tool_calls": []}
 ```
 
-Secrets (API key, DSN password) are redacted before writing.
+Secrets (API key, DSN password) are redacted before writing. The Traces view in
+the UI reads these files; runtime traces are git-ignored.

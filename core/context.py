@@ -21,13 +21,6 @@ AGENT_CONTEXT_BUDGETS = {
     "reporter": 25_000,  # 25KB
 }
 
-# Agent-specific evidence limits - cap which items to include in context
-AGENT_EVIDENCE_LIMITS = {
-    "plan": 0,  # No evidence needed for planning
-    "investigate": 6,  # Max 6 evidence items for investigator
-    "answer": 6,  # Max 6 evidence items for reporter
-}
-
 _ARTIFACT_MARKER = "[artifact: "
 _STRUCTURED_MARKER = "\n[structured]\n"
 # Truncation marker format - shared with core.utils.truncate_text
@@ -37,6 +30,7 @@ TRUNCATION_MARKER = "\n\n... [context truncated: {omitted} chars omitted] ...\n\
 def build_context(
     step: Step,
     artifacts: dict[str, AgentResult],
+    settings: Settings,
     budget: int,
 ) -> tuple[str, bool]:
     """Assemble the step's input from its declared reads only.
@@ -50,8 +44,8 @@ def build_context(
         artifact = artifacts.get(artifact_id)
         if artifact is None or artifact.status != "ok":
             continue
-        # Apply evidence limits to reduce token usage
-        limit = AGENT_EVIDENCE_LIMITS.get(artifact_id, 6)
+        # Apply evidence limits from settings to reduce token usage
+        limit = settings.evidence_limits.get(artifact_id, 6)
         if limit > 0 and artifact.data:
             parts.append(f"[artifact: {artifact_id}]\n{render_artifact_limited(artifact, limit)}")
         else:

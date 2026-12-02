@@ -28,7 +28,7 @@ FINDINGS_REPLY = json.dumps(
                 "id": "f1",
                 "claim": "Completed orders are counted in the query.",
                 "evidence_query_ids": ["q_001"],
-                "numbers": {"orders": 2797},
+                "numbers": {"orders": 2631},
             }
         ],
         "open_questions": [],

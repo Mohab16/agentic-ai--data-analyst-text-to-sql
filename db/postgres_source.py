@@ -13,8 +13,10 @@ the boundary, not here.
 
 from __future__ import annotations
 
+import logging
 import time
-from datetime import date
+from contextlib import suppress
+from datetime import date, datetime
 from typing import Any
 
 from db.base import (
@@ -33,6 +35,21 @@ from db.base import (
 _MAX_DISTINCT_PROBES = 10
 _MAX_DISTINCT_VALUE = 20
 _PROGRESS_CHECK_INTERVAL = 5000
+
+logger = logging.getLogger(__name__)
+
+
+def _normalize_url(url: str) -> str:
+    """Accept SQLAlchemy-style ``postgresql+psycopg://`` URLs.
+
+    ``psycopg.connect`` only understands libpq schemes, so the driver suffix
+    has to be removed before connecting.
+    """
+    if url.startswith(("postgresql+", "postgres+")):
+        scheme, separator, remainder = url.partition("://")
+        if separator and scheme.endswith("+psycopg"):
+            return f"postgresql://{remainder}"
+    return url
 
 
 def _classify_error(exc: Exception) -> str:
@@ -83,13 +100,19 @@ class PostgresDatabase(Database):
         read-only transaction.
         """
         import psycopg
-        from psycopg import sql
 
-        conn = psycopg.connect(url, autocommit=False)
-        conn.set_readonly(True)
-
-        # Introspect schema
-        snapshot = _introspect(conn, reference_date or date.today())
+        conn = psycopg.connect(_normalize_url(url), autocommit=False)
+        try:
+            # psycopg 3 exposes set_read_only(), not set_readonly(). It must be
+            # set before any transaction starts, which is why it runs before
+            # introspection.
+            conn.set_read_only(True)
+            snapshot = _introspect(conn, reference_date or date.today())
+        except Exception:
+            # Do not leak the connection when construction fails halfway.
+            with suppress(Exception):
+                conn.close()
+            raise
         return cls(conn, snapshot)
 
     @property
@@ -112,25 +135,30 @@ class PostgresDatabase(Database):
 
         from psycopg import sql
 
-        # Fetch sample rows
-        cur = self._connection.execute(
-            sql.SQL("SELECT * FROM {table} LIMIT {limit}").format(
-                table=sql.Identifier(info.name),
-                limit=sql.Literal(sample_rows),
+        # A savepoint keeps a failed detail query from poisoning the outer
+        # read-only transaction.
+        with self._connection.transaction():
+            # Fetch sample rows
+            cur = self._connection.execute(
+                sql.SQL("SELECT * FROM {table} LIMIT {limit}").format(
+                    table=sql.Identifier(info.name),
+                    limit=sql.Literal(sample_rows),
+                )
             )
-        )
-        rows = cur.fetchall()
-        sample = tuple(dict(zip((col.name for col in info.columns), row)) for row in rows)
+            rows = cur.fetchall()
+            sample = tuple(
+                dict(zip((col.name for col in info.columns), row)) for row in rows
+            )
 
-        # Get distinct values for low-cardinality columns
-        distinct = tuple(
-            values
-            for values in (
-                _distinct_values(self._connection, info, column)
-                for column in _probable_columns(info)
+            # Get distinct values for low-cardinality columns
+            distinct = tuple(
+                values
+                for values in (
+                    _distinct_values(self._connection, info, column)
+                    for column in _probable_columns(info)
+                )
+                if values is not None
             )
-            if values is not None
-        )
 
         return TableDescription(
             table=info,
@@ -149,24 +177,29 @@ class PostgresDatabase(Database):
         if max_rows < 1:
             raise ValueError("max_rows must be at least 1")
 
-        from psycopg import sql
+        import psycopg
+        from psycopg import sql as pgsql
 
         started = time.perf_counter()
 
         try:
-            # Set statement timeout
-            self._connection.execute(
-                sql.SQL("SET LOCAL statement_timeout = {}").format(
-                    sql.Literal(timeout_ms)
+            # A nested transaction is a SAVEPOINT on an already-open
+            # transaction. If the statement fails or times out, psycopg rolls
+            # back to the savepoint, so the outer read-only transaction is
+            # still usable for the next query.
+            with self._connection.transaction():
+                self._connection.execute(
+                    pgsql.SQL("SET LOCAL statement_timeout = {}").format(
+                        pgsql.Literal(timeout_ms)
+                    )
                 )
-            )
-            cur = self._connection.execute(sql.SQL(sql))
-            if cur.description is None:
-                raise psycopg.ProgrammingError(
-                    "the statement returned no result set; only SELECT queries return rows"
-                )
-            columns = tuple(desc[0] for desc in cur.description)
-            rows = cur.fetchmany(max_rows + 1)
+                cur = self._connection.execute(pgsql.SQL(sql))
+                if cur.description is None:
+                    raise psycopg.ProgrammingError(
+                        "the statement returned no result set; only SELECT queries return rows"
+                    )
+                columns = tuple(desc[0] for desc in cur.description)
+                rows = cur.fetchmany(max_rows + 1)
         except Exception as exc:
             kind = _classify_error(exc)
             message = str(exc)
@@ -205,9 +238,14 @@ class PostgresDatabase(Database):
         return self._errors.recent_ids()
 
     def close(self) -> None:
-        """Roll back the read-only transaction and close the connection."""
-        self._connection.rollback()
-        self._connection.close()
+        """Roll back the read-only transaction and close the connection.
+
+        Cleanup must not raise: it also runs on the error path in ``wire._run``.
+        """
+        with suppress(Exception):
+            self._connection.rollback()
+        with suppress(Exception):
+            self._connection.close()
 
 
 def _introspect(
@@ -328,6 +366,8 @@ def _introspect(
 
 def _data_span(conn: Any, tables: list[TableInfo]) -> tuple[date | None, date | None]:
     """Infer the data span from date columns in the schema."""
+    from psycopg import sql
+
     # Look for common date columns: order_date, created_at, etc.
     date_cols = [
         (t.name, c.name)
@@ -343,25 +383,44 @@ def _data_span(conn: Any, tables: list[TableInfo]) -> tuple[date | None, date | 
 
     for table, col in date_cols[:5]:  # Limit to first 5 to avoid too many queries
         try:
-            cur = conn.execute(
-                sql.SQL("SELECT MIN({col}), MAX({col}) FROM {table}").format(
-                    col=sql.Identifier(col),
-                    table=sql.Identifier(table),
+            # A savepoint keeps one unreadable date column from aborting the
+            # introspection transaction.
+            with conn.transaction():
+                cur = conn.execute(
+                    sql.SQL("SELECT MIN({col}), MAX({col}) FROM {table}").format(
+                        col=sql.Identifier(col),
+                        table=sql.Identifier(table),
+                    )
                 )
+                row = cur.fetchone()
+        except Exception as exc:  # noqa: BLE001 - best-effort metadata
+            logger.debug(
+                "could not determine data span from %s.%s: %s", table, col, exc
             )
-            row = cur.fetchone()
-            if row[0]:
-                d = row[0] if isinstance(row[0], date) else date.fromisoformat(str(row[0]))
-                if min_date is None or d < min_date:
-                    min_date = d
-            if row[1]:
-                d = row[1] if isinstance(row[1], date) else date.fromisoformat(str(row[1]))
-                if max_date is None or d > max_date:
-                    max_date = d
-        except Exception:
             continue
 
+        first = _as_date(row[0])
+        last = _as_date(row[1])
+        if first is not None and (min_date is None or first < min_date):
+            min_date = first
+        if last is not None and (max_date is None or last > max_date):
+            max_date = last
+
     return min_date, max_date
+
+
+def _as_date(value: Any) -> date | None:
+    """Normalize a driver value (date, datetime, or ISO string) to a date."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    try:
+        return date.fromisoformat(str(value)[:10])
+    except ValueError:
+        return None
 
 
 def _probable_columns(info: TableInfo) -> tuple[str, ...]:

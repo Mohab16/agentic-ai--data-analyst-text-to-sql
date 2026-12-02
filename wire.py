@@ -95,20 +95,27 @@ def _run(
 ) -> RunOutcome:
     """Run the named steps of the fixed workflow, on one task and one trace."""
     database = open_database(settings)
-    artifacts = {
-        "question": AgentResult(status="ok", text=question),
-        "schema": schema_artifact(database, settings),
-    }
-    plan = select_steps(
-        build_plan(new_task_id(), max_steps=settings.max_steps), step_ids
-    )
-    return execute(
-        plan,
-        build_agents(settings, database),
-        settings,
-        TraceStore.from_settings(settings),
-        artifacts,
-    )
+    try:
+        artifacts = {
+            "question": AgentResult(status="ok", text=question),
+            "schema": schema_artifact(database, settings),
+        }
+        plan = select_steps(
+            build_plan(new_task_id(), max_steps=settings.max_steps), step_ids
+        )
+        return execute(
+            plan,
+            build_agents(settings, database),
+            settings,
+            TraceStore.from_settings(settings),
+            artifacts,
+        )
+    finally:
+        # A postgres connection is opened per run and must not outlive it.
+        # The mock adapter has no close() unless it opts in, hence getattr.
+        close = getattr(database, "close", None)
+        if callable(close):
+            close()
 
 
 def plan_question(settings: Settings, question: str) -> RunOutcome:

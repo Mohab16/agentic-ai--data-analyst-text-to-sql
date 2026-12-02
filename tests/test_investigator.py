@@ -13,6 +13,8 @@ import pytest
 
 from agents.investigator import (
     FindingsInvalid,
+    _same_number_exact,
+    _trim_conversation,
     make_investigator,
     parse_findings_payload,
 )
@@ -58,7 +60,7 @@ def findings_payload(
                 "id": "f1",
                 "claim": "Completed orders were counted.",
                 "evidence_query_ids": list(evidence),
-                "numbers": {"orders": 2938} if numbers is None else numbers,
+                "numbers": {"orders": 2760} if numbers is None else numbers,
             }
         ],
         "open_questions": [],
@@ -88,7 +90,7 @@ def test_a_tool_turn_then_findings_becomes_a_report(
         database,
         scripted_llm,
         tool_turn(execute_call()),
-        findings_payload(numbers={"orders": 2938}),
+        findings_payload(numbers={"orders": 2760}),
     )
 
     assert result.status == "ok"
@@ -99,7 +101,7 @@ def test_a_tool_turn_then_findings_becomes_a_report(
     report = from_dict(InvestigationReport, result.data or {})
     assert report.stop_reason == "model_finished"
     assert [finding.id for finding in report.findings] == ["f1"]
-    assert report.findings[0].numbers == {"orders": 2938.0}
+    assert report.findings[0].numbers == {"orders": 2760.0}
     assert report.findings[0].evidence_query_ids == ("q_001",)
     assert [record.status for record in report.queries] == ["ok"]
     assert report.queries[0].row_count == 1
@@ -432,7 +434,7 @@ def test_the_artifact_lists_evidence_and_the_query_log(
     )
     assert "findings: 1" in result.text
     assert "f1  [q_001]" in result.text
-    assert "numbers: orders=2938" in result.text
+    assert "numbers: orders=2760" in result.text
     assert f"queries: 1 attempted of {settings.max_queries} allowed" in result.text
     assert "SELECT COUNT(*) AS n FROM orders" in result.text
     assert "stop reason: model_finished" in result.text
@@ -554,3 +556,135 @@ def test_an_empty_report_is_rejected_by_the_parser() -> None:
 
 def test_a_non_object_payload_is_rejected() -> None:
     assert problems_for(["f1"]) == ["the reply is not a JSON object"]
+
+
+def test_rounded_row_values_are_accepted_but_fabricated_numbers_are_not() -> None:
+    # Display rounding: the model copies the number it saw, which may be rounded.
+    assert _same_number_exact(0.0645, 0.06450488145)
+    assert _same_number_exact(0.0213, 0.02127659574)
+    assert _same_number_exact(1433.28, 1433.275488)
+    assert _same_number_exact(-11.8, -11.8000001)
+    # A genuinely different number is still rejected.
+    assert not _same_number_exact(0.10, 0.06450488145)
+    assert not _same_number_exact(2, 3)
+
+
+# --------------------------------------------------------------------------
+# Conversation trimming
+# --------------------------------------------------------------------------
+
+
+def _tool_turn(index: int, *, chars: int = 10) -> list[Message]:
+    call = ToolCall(id=f"call_{index}", name="execute_sql", arguments={"sql": "SELECT 1"})
+    return [
+        Message(role="assistant", content="", tool_calls=(call,)),
+        Message(
+            role="tool",
+            content="r" * chars,
+            tool_call_id=call.id,
+            name="execute_sql",
+        ),
+    ]
+
+
+def _assert_tool_pairs_are_intact(messages: list[Message]) -> None:
+    pending: set[str] = set()
+    for message in messages[1:]:
+        if message.role == "assistant":
+            pending = {call.id for call in message.tool_calls}
+        elif message.role == "tool":
+            assert message.tool_call_id in pending, "orphaned tool result"
+            pending.discard(message.tool_call_id)
+
+
+def test_trimming_keeps_the_context_and_whole_tool_turns() -> None:
+    messages = [Message(role="user", content="QUESTION")]
+    for index in range(8):
+        messages.extend(_tool_turn(index))
+
+    trimmed = _trim_conversation(messages, max_messages=7, max_chars=10_000)
+
+    assert trimmed[0].content == "QUESTION"
+    assert len(trimmed) == 7  # head + three whole assistant/tool pairs
+    _assert_tool_pairs_are_intact(trimmed)
+    assert trimmed[-1].tool_call_id == "call_7"
+
+
+def test_trimming_never_starts_with_an_orphan_tool_message() -> None:
+    messages = [
+        Message(role="user", content="QUESTION"),
+        Message(role="tool", content="orphan", tool_call_id="call_0"),
+        Message(
+            role="assistant",
+            content="",
+            tool_calls=(ToolCall(id="call_1", name="execute_sql"),),
+        ),
+        Message(role="tool", content="ok", tool_call_id="call_1", name="execute_sql"),
+    ]
+
+    trimmed = _trim_conversation(messages, max_messages=10, max_chars=10_000)
+
+    assert [message.role for message in trimmed] == ["user", "assistant", "tool"]
+    _assert_tool_pairs_are_intact(trimmed)
+
+
+def test_char_budget_drops_whole_turns_only() -> None:
+    messages = [Message(role="user", content="QUESTION")]
+    for index in range(6):
+        messages.extend(_tool_turn(index, chars=1000))
+
+    trimmed = _trim_conversation(messages, max_messages=100, max_chars=2500)
+
+    assert len(trimmed) == 5  # head + two whole 1000-char pairs
+    _assert_tool_pairs_are_intact(trimmed)
+    assert trimmed[-1].tool_call_id == "call_5"
+
+
+def _tool_response(index: int) -> LLMResponse:
+    return LLMResponse(
+        text="",
+        tool_calls=(
+            ToolCall(
+                id=f"call_{index}",
+                name="execute_sql",
+                arguments={"sql": "SELECT COUNT(*) AS n FROM orders"},
+            ),
+        ),
+        finish_reason="tool_calls",
+        tokens_in=1,
+        tokens_out=1,
+    )
+
+
+def test_a_long_tool_loop_keeps_the_context_and_a_valid_transcript(
+    settings: Settings, database: Database, scripted_llm
+) -> None:
+    """Trimming happens for real in the loop, not just in the helper."""
+    replies = [_tool_response(index) for index in range(7)]
+    replies.append(
+        json.dumps(
+            {
+                "findings": [
+                    {
+                        "id": "f1",
+                        "claim": "Completed orders were counted.",
+                        "evidence_query_ids": ["q_001"],
+                    }
+                ],
+                "open_questions": [],
+                "notes": [],
+            }
+        )
+    )
+
+    result, client, _toolset = run(settings, database, scripted_llm, *replies)
+
+    assert result.status == "ok"
+    assert result.data is not None
+    assert len(result.data["queries"]) == 7
+    assert len(client.requests) == 8
+    for request in client.requests:
+        assert request.messages[0].content == CONTEXT
+        _assert_tool_pairs_are_intact(list(request.messages))
+    # The window was trimmed: a full 7-turn transcript would be 15 messages.
+    assert max(len(request.messages) for request in client.requests) <= 12

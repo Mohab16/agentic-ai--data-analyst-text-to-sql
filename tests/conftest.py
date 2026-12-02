@@ -36,6 +36,7 @@ def env() -> dict[str, str]:
         "DATABASE_BACKEND": "mock",
         "MOCK_SEED": "7",
         "MOCK_MONTHS": "12",
+        "REFERENCE_DATE": "2026-12-02",
         "CONTEXT_BUDGET": "4000",
     }
 

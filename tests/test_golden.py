@@ -61,7 +61,7 @@ def test_golden_truthful_question_matches_the_query(
         scripted_llm,
         json.dumps(PLAN_PAYLOAD),
         call_execute(COUNT_SQL),
-        findings_reply(numbers={"orders": 2797}),
+        findings_reply(numbers={"orders": 2631}),
         reporter_replies=(json.dumps(ANSWER_PAYLOAD),),
     )
 
@@ -155,7 +155,7 @@ def test_golden_number_mismatch_is_rejected(
     assert main([QUESTION]) == EXIT_RUN_FAILED
     err = capsys.readouterr().err
     assert "9999" in err
-    assert "2797" in err
+    assert "2631" in err
 
 
 # --------------------------------------------------------------------------- #
@@ -180,7 +180,7 @@ def test_golden_json_payload_carries_evidence(
 
     assert main(["--json", QUESTION]) == EXIT_OK
     payload = json.loads(capsys.readouterr().out)
-    assert payload["investigation"]["findings"][0]["numbers"] == {"orders": 2797.0}
+    assert payload["investigation"]["findings"][0]["numbers"] == {"orders": 2631.0}
     queries = payload["investigation"]["queries"]
     assert len(queries) == 1
     assert queries[0]["status"] == "ok"

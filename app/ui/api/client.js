@@ -1,0 +1,249 @@
+/**
+ * api/client.js
+ * 
+ * Centralized API client for the AI Data Analyst frontend.
+ * 
+ * All fetch calls from the original index.html <script> block have been
+ * consolidated here with consistent error handling and response shaping.
+ * 
+ * Exports functions that return normalized response objects:
+ *   { success: true, data: ... }       on OK
+ *   { success: false, error: ... }     on failure
+ * 
+ * No external dependencies - uses the global `fetch` available in the browser.
+ */
+
+// Base URL for API calls
+// The FastAPI app serves API endpoints at root, UI at /ui
+// Use absolute path to ensure correct routing from /ui/
+const API_BASE = '';
+
+// ---------------------------------------------------------------------------
+// Health check
+// ---------------------------------------------------------------------------
+
+/**
+ * GET /health
+ * Returns status and version of the backend.
+ */
+export async function fetchHealth() {
+  try {
+    const res = await fetch(`${API_BASE}/health`);
+    if (!res.ok) {
+      const txt = await res.text();
+      return { success: false, error: `Health check failed: ${res.status}` };
+    }
+    const data = await res.json();
+    return { success: true, data };
+  } catch (err) {
+    return { success: false, error: `Network error: ${err.message}` };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Traces
+// ---------------------------------------------------------------------------
+
+/**
+ * GET /traces
+ * Lists all available traces.
+ * 
+ * Returns: { success: true, traces: [] } or { success: false, error: ... }
+ */
+export async function listTraces() {
+  try {
+    const res = await fetch(`${API_BASE}/traces`);
+    if (!res.ok) {
+      const txt = await res.text();
+      return { success: false, error: `Failed to load traces: ${res.status}` };
+    }
+    const data = await res.json();
+    return { success: true, traces: data };
+  } catch (err) {
+    return { success: false, error: `Network error: ${err.message}` };
+  }
+}
+
+/**
+ * GET /traces/{task_id}
+ * Gets content of a specific trace.
+ * 
+ * @param {string} taskId - The trace task ID
+ * @returns {Promise<{success: boolean, data: any, error: string}>}
+ */
+export async function getTrace(taskId) {
+  try {
+    const res = await fetch(`${API_BASE}/traces/${taskId}`);
+    if (!res.ok) {
+      return { success: false, error: `Trace not found: ${res.status}` };
+    }
+    const data = await res.json();
+    return { success: true, data };
+  } catch (err) {
+    return { success: false, error: `Network error: ${err.message}` };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Question/Answer
+// ---------------------------------------------------------------------------
+
+/**
+ * POST /answer
+ * Full workflow: plan, investigate, and answer.
+ * 
+ * @param {string} question - The business question to investigate
+ * @returns {Promise<{success: boolean, data: any, error: string}>}
+ *   On success: data contains the AnswerResponse shape
+ *   On error: error message string
+ */
+export async function submitQuestion(question) {
+  try {
+    const res = await fetch('/answer', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ question }),
+    });
+
+    if (!res.ok) {
+      const txt = await res.text();
+      // Handle answer_invalid error gracefully
+      if (txt.includes('answer_invalid')) {
+        return {
+          success: false,
+          error: 'The LLM returned an empty answer. Please try rephrasing your question.',
+        };
+      }
+      return { success: false, error: `Error: ${txt}` };
+    }
+
+    const data = await res.json();
+    return { success: true, data };
+  } catch (err) {
+    return { success: false, error: `Network error: ${err.message}` };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Plan (optional endpoint)
+// ---------------------------------------------------------------------------
+
+/**
+ * POST /plan
+ * One model call: question + schema in, plan out.
+ * 
+ * @param {string} question - The business question
+ * @returns {Promise<{success: boolean, data: any, error: string}>}
+ */
+export async function planQuestion(question) {
+  try {
+    const res = await fetch(`${API_BASE}/plan`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ question }),
+    });
+
+    if (!res.ok) {
+      const txt = await res.text();
+      return { success: false, error: `Plan failed: ${txt}` };
+    }
+    const data = await res.json();
+    return { success: true, data };
+  } catch (err) {
+    return { success: false, error: `Network error: ${err.message}` };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Investigate (optional endpoint)
+// ---------------------------------------------------------------------------
+
+/**
+ * POST /investigate
+ * Plan, then investigate. Returns evidence without the answer.
+ * 
+ * @param {string} question - The business question
+ * @returns {Promise<{success: boolean, data: any, error: string}>}
+ */
+export async function investigateQuestion(question) {
+  try {
+    const res = await fetch(`${API_BASE}/investigate`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ question }),
+    });
+
+    if (!res.ok) {
+      const txt = await res.text();
+      return { success: false, error: `Investigation failed: ${txt}` };
+    }
+    const data = await res.json();
+    return { success: true, data };
+  } catch (err) {
+    return { success: false, error: `Network error: ${err.message}` };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Utility: check if API call is in flight
+// ---------------------------------------------------------------------------
+
+/**
+ * Indicates whether any API request is currently pending.
+ * Used by UI components to show loading states.
+ * @type {number} Promise count (0 = idle, >0 = in flight)
+ */
+let apiInFlight = 0;
+
+export function getApiInFlight() {
+  return apiInFlight;
+}
+
+export function setApiInFlight(value) {
+  apiInFlight = value;
+}
+
+export function incrementApiInFlight() {
+  apiInFlight++;
+  return apiInFlight;
+}
+
+export function decrementApiInFlight() {
+  apiInFlight--;
+  return apiInFlight;
+}
+
+// Wrap a fetch call to track in-flight count
+function trackFetch(promise) {
+  apiInFlight++;
+  return promise.finally(() => {
+    apiInFlight--;
+  });
+}
+
+// Export the tracked fetch for use by components if needed
+export { trackFetch };
+
+// ---------------------------------------------------------------------------
+// Example usage (commented out - for documentation):
+// ---------------------------------------------------------------------------
+//
+// // Basic usage:
+// // const result = await submitQuestion('Why did revenue drop?');
+// // if (result.success) {
+// //   // Render the answer using the response data
+// //   renderAnswer(result.data);
+// // } else {
+// //   alert(result.error);
+// // }
+//
+// // With loading state:
+// // if (apiClient.apiInFlight > 0) {
+// //   showSubmitLoader();
+// // }

@@ -84,6 +84,9 @@ class Settings:
     # Rows of each result kept as evidence in the report (0 keeps none).
     trace_sample_rows: int
 
+    # Evidence limits per agent (C-05, X-02)
+    evidence_limits: dict[str, int]
+
     @property
     def llm_configured(self) -> bool:
         return bool(self.llm_api_key and self.llm_model)
@@ -148,12 +151,21 @@ class Settings:
             statement_timeout_ms=_int(
                 source, "STATEMENT_TIMEOUT_MS", 15_000, problems, minimum=100
             ),
-            context_budget=_int(source, "CONTEXT_BUDGET", 24_000, problems, minimum=500),
+            context_budget=_int(source, "CONTEXT_BUDGET", 100_000, problems, minimum=500),
             wall_clock_s=_int(source, "WALL_CLOCK_S", 600, problems, minimum=5),
             trace_dir=Path(_text(source, "TRACE_DIR", "traces")),
             trace_sample_rows=_int(
                 source, "TRACE_SAMPLE_ROWS", 5, problems, minimum=0
             ),
+            evidence_limits={
+                "plan": _int(source, "EVIDENCE_LIMIT_PLAN", 0, problems, minimum=0),
+                "investigate": _int(
+                    source, "EVIDENCE_LIMIT_INVESTIGATE", 6, problems, minimum=0
+                ),
+                "answer": _int(
+                    source, "EVIDENCE_LIMIT_ANSWER", 6, problems, minimum=0
+                ),
+            },
         )
 
         if problems:
@@ -187,6 +199,7 @@ class Settings:
             "wall_clock_s": self.wall_clock_s,
             "trace_dir": str(self.trace_dir),
             "trace_sample_rows": self.trace_sample_rows,
+            "evidence_limits": self.evidence_limits,
         }
 
     def secrets(self) -> tuple[str, ...]:

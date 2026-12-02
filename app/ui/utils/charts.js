@@ -1,0 +1,200 @@
+/**
+ * utils/charts.js
+ *
+ * Deterministic inline-SVG charts built from a query's preview rows.
+ *
+ * Deliberately conservative rules — a chart is only drawn when the data is
+ * unambiguous:
+ *   - a header plus at least two usable data rows;
+ *   - exactly one numeric column (anything else is skipped);
+ *   - a date/time-like label column becomes a line chart, otherwise a
+ *     horizontal bar chart (only for non-negative values).
+ *
+ * All text comes from SQL results, so it is escaped before it reaches the SVG.
+ */
+
+import { escapeHtml } from './dom.js';
+
+const MAX_BAR_ROWS = 8;
+const MAX_LINE_POINTS = 12;
+
+/** Parse a pipe-delimited preview cell into a number, or null. */
+function toNumber(cell) {
+  if (cell === null || cell === undefined) return null;
+  let s = String(cell).trim();
+  if (!s) return null;
+  const negative = /^\((.*)\)$/.test(s); // (1,234) accounting style
+  s = s.replace(/[(),$€£¥%\s]/g, '');
+  if (!/^-?\d*\.?\d+$/.test(s)) return null;
+  const n = Number(s);
+  if (!Number.isFinite(n)) return null;
+  return negative ? -n : n;
+}
+
+function looksTemporal(name, values) {
+  if (/date|time|month|week|quarter|year|day/i.test(name || '')) return true;
+  const present = values.filter((v) => v !== null && String(v).trim() !== '');
+  if (!present.length) return false;
+  return present.every((v) => /^\d{4}(-\d{2}(-\d{2})?)?$/.test(String(v).trim()));
+}
+
+/**
+ * Turn a query preview into `{ header, rows }`.
+ *
+ * @param {string[]} columns - Declared column names (preferred when they line up).
+ * @param {string} preview - Header line + ` | `-delimited rows.
+ * @returns {{header: string[], rows: string[][]}|null}
+ */
+export function parsePreviewTable(columns, preview) {
+  const lines = String(preview || '')
+    .split('\n')
+    .map((line) => line.replace(/\r$/, ''))
+    .filter((line) => line.trim() !== '');
+  if (lines.length < 2) return null;
+
+  // Drop a trailing "(N more rows)" note.
+  if (/^\(\d[\d,]* more rows?\)$/i.test(lines[lines.length - 1].trim())) {
+    lines.pop();
+  }
+  if (lines.length < 2) return null;
+
+  const header = lines[0].split(' | ').map((h) => h.trim());
+  const rows = lines
+    .slice(1)
+    .map((line) => line.split(' | ').map((cell) => cell.trim()))
+    .filter((cells) => cells.length === header.length);
+  if (rows.length < 2) return null;
+
+  if (Array.isArray(columns) && columns.length === header.length) {
+    return { header: columns.map(String), rows };
+  }
+  return { header, rows };
+}
+
+function truncate(text, max) {
+  const s = String(text);
+  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+}
+
+function formatValue(n) {
+  const rounded = Math.round(n * 100) / 100;
+  return Math.abs(rounded) >= 1000
+    ? rounded.toLocaleString(undefined, { maximumFractionDigits: 1 })
+    : String(rounded);
+}
+
+function horizontalBars(labelHeader, valueHeader, pairs) {
+  const shown =
+    pairs.length > MAX_BAR_ROWS
+      ? [...pairs].sort((a, b) => b.value - a.value).slice(0, MAX_BAR_ROWS)
+      : pairs;
+
+  const w = 340;
+  const rowH = 26;
+  const gap = 8;
+  const padL = 104;
+  const padR = 66;
+  const padT = 6;
+  const h = padT + shown.length * (rowH + gap) - gap;
+  const trackW = w - padL - padR;
+  const maxAbs = Math.max(...shown.map((p) => Math.abs(p.value)), 1);
+
+  const rows = shown
+    .map((p, i) => {
+      const y = padT + i * (rowH + gap);
+      const barW = Math.max(3, (Math.abs(p.value) / maxAbs) * trackW);
+      return `
+        <g class="chart-row">
+          <text class="chart-label" x="${padL - 10}" y="${y + rowH * 0.5}" dominant-baseline="middle" text-anchor="end">${escapeHtml(truncate(p.label, 18))}</text>
+          <rect class="chart-track" x="${padL}" y="${y + 4}" width="${trackW}" height="${rowH - 8}" rx="4"></rect>
+          <rect class="chart-bar" x="${padL}" y="${y + 4}" width="${barW.toFixed(1)}" height="${rowH - 8}" rx="4"></rect>
+          <text class="chart-value" x="${(padL + barW + 8).toFixed(1)}" y="${y + rowH * 0.5}" dominant-baseline="middle">${escapeHtml(formatValue(p.value))}</text>
+        </g>`;
+    })
+    .join('');
+
+  return {
+    type: 'bar',
+    caption: `${valueHeader} by ${labelHeader}`,
+    svg: `<svg class="wb-chart" viewBox="0 0 ${w} ${h}" role="img" aria-label="${escapeHtml(valueHeader)} by ${escapeHtml(labelHeader)}" preserveAspectRatio="xMinYMin meet">${rows}</svg>`,
+  };
+}
+
+function lineChart(labelHeader, valueHeader, pairs) {
+  const shown = pairs.slice(0, MAX_LINE_POINTS);
+  const w = 340;
+  const h = 132;
+  const padL = 40;
+  const padR = 14;
+  const padT = 16;
+  const padB = 26;
+  const vals = shown.map((p) => p.value);
+  const lo = Math.min(...vals);
+  const hi = Math.max(...vals);
+  const range = hi - lo || 1;
+  const innerW = w - padL - padR;
+  const innerH = h - padT - padB;
+  const baseY = padT + innerH;
+  const xAt = (i) =>
+    padL + (shown.length === 1 ? innerW / 2 : (i * innerW) / (shown.length - 1));
+  const yAt = (v) => padT + (1 - (v - lo) / range) * innerH;
+
+  const points = shown.map((p, i) => `${xAt(i).toFixed(1)},${yAt(p.value).toFixed(1)}`);
+  const area = `${padL},${baseY.toFixed(1)} ${points.join(' ')} ${(padL + innerW).toFixed(1)},${baseY.toFixed(1)}`;
+  const dots = shown
+    .map((p, i) => `<circle class="chart-dot" cx="${xAt(i).toFixed(1)}" cy="${yAt(p.value).toFixed(1)}" r="2.6"></circle>`)
+    .join('');
+  const first = shown[0];
+  const last = shown[shown.length - 1];
+
+  return {
+    type: 'line',
+    caption: `${valueHeader} over ${labelHeader}`,
+    svg: `
+      <svg class="wb-chart" viewBox="0 0 ${w} ${h}" role="img" aria-label="${escapeHtml(valueHeader)} over ${escapeHtml(labelHeader)}" preserveAspectRatio="xMinYMin meet">
+        <line class="chart-axis" x1="${padL}" y1="${baseY.toFixed(1)}" x2="${(padL + innerW).toFixed(1)}" y2="${baseY.toFixed(1)}"></line>
+        <polygon class="chart-area" points="${area}"></polygon>
+        <polyline class="chart-line" points="${points.join(' ')}"></polyline>
+        ${dots}
+        <text class="chart-axis-label" x="${padL}" y="${(h - 8).toFixed(0)}" text-anchor="start">${escapeHtml(truncate(first.label, 14))}</text>
+        <text class="chart-axis-label" x="${(padL + innerW).toFixed(1)}" y="${(h - 8).toFixed(0)}" text-anchor="end">${escapeHtml(truncate(last.label, 14))}</text>
+        <text class="chart-value" x="${padL}" y="${(padT - 3).toFixed(1)}">${escapeHtml(formatValue(hi))}</text>
+        <text class="chart-value" x="${padL}" y="${baseY.toFixed(1)}">${escapeHtml(formatValue(lo))}</text>
+      </svg>`,
+  };
+}
+
+/**
+ * Build an evidence chart for a query, or null when the data is ambiguous.
+ *
+ * @param {string[]} columns
+ * @param {string} preview
+ * @returns {{type: 'bar'|'line', caption: string, svg: string}|null}
+ */
+export function buildEvidenceChart(columns, preview) {
+  const parsed = parsePreviewTable(columns, preview);
+  if (!parsed) return null;
+  const { header, rows } = parsed;
+
+  const numericCols = [];
+  for (let c = 0; c < header.length; c += 1) {
+    if (rows.every((r) => toNumber(r[c]) !== null)) numericCols.push(c);
+  }
+  if (numericCols.length !== 1) return null;
+
+  const valueCol = numericCols[0];
+  let labelCol = 0;
+  while (labelCol === valueCol) labelCol += 1;
+  if (labelCol >= header.length) return null;
+
+  const pairs = rows
+    .map((r) => ({ label: r[labelCol] ?? '', value: toNumber(r[valueCol]) }))
+    .filter((p) => p.value !== null);
+  if (pairs.length < 2) return null;
+
+  if (looksTemporal(header[labelCol], pairs.map((p) => p.label))) {
+    return lineChart(header[labelCol], header[valueCol], pairs);
+  }
+  if (pairs.some((p) => p.value < 0)) return null;
+  return horizontalBars(header[labelCol], header[valueCol], pairs);
+}

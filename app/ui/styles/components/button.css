@@ -1,0 +1,136 @@
+/**
+ * components/atoms/button.css
+ * 
+ * Button variant styles extracted from the monolithic index.html inline styles.
+ * Each variant corresponds to a button class found in the original UI.
+ */
+
+ .nav-tab {
+    background: transparent;
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+    padding: 0.45rem 0.9rem;
+    border-radius: var(--border-radius-control);
+    font-size: 0.8rem;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.15s ease;
+}
+
+.nav-tab:hover:not(.active) {
+    color: var(--text-main);
+    border-color: var(--accent-emerald);
+}
+
+.nav-tab.active {
+    background: var(--accent-soft);
+    color: var(--accent-emerald);
+    border-color: var(--accent-emerald);
+}
+
+.nav-tab.active:hover {
+    color: var(--accent-emerald);
+    border-color: var(--accent-emerald);
+    background: var(--accent-soft);
+}
+
+.wb-submit-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    padding: 0.75rem 1.5rem;
+    background: var(--accent-emerald);
+    color: var(--bg-color);
+    border: none;
+    border-radius: var(--border-radius-control);
+    font-size: 0.875rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s ease, transform 0.1s ease;
+    white-space: nowrap;
+}
+
+.wb-submit-btn:hover:not(:disabled) {
+    background: var(--accent-sage);
+}
+
+.wb-submit-btn:active:not(:disabled) {
+    transform: scale(0.98);
+}
+
+.wb-submit-btn:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+}
+
+.wb-submit-btn .btn-loader {
+    display: none;
+    width: 16px;
+    height: 16px;
+    border: 2px solid transparent;
+    border-top-color: currentColor;
+    border-radius: 50%;
+    animation: spin 0.8s linear infinite;
+}
+
+.wb-submit-btn.loading .btn-text {
+    display: none;
+}
+
+.wb-submit-btn.loading .btn-loader {
+    display: block;
+}
+
+@keyframes spin {
+    to { transform: rotate(360deg); }
+}
+
+.wb-link-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    padding: 0.5rem 0.875rem;
+    background: transparent;
+    color: var(--accent-emerald);
+    border: 1px solid var(--accent-emerald);
+    border-radius: var(--border-radius-control);
+    font-size: 0.75rem;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.15s ease;
+}
+
+.wb-link-btn:hover {
+    background: var(--accent-soft);
+}
+
+.wb-link-btn svg {
+    width: 16px;
+    height: 16px;
+}
+
+.preset-chip {
+    background: var(--surface-2);
+    color: var(--accent-emerald);
+    border: 1px solid var(--accent-soft);
+    padding: 0.4rem 0.7rem;
+    border-radius: var(--border-radius-control);
+    font-size: 0.75rem;
+    cursor: pointer;
+    transition: all 0.15s ease;
+}
+
+.preset-chip:hover {
+    background: var(--accent-soft);
+}
+
+.preset-chip:active {
+    background: var(--accent-soft);
+}
+
+.preset-chip:focus-visible {
+    outline: 2px solid var(--accent-emerald);
+    outline-offset: 2px;
+}

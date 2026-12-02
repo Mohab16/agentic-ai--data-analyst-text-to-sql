@@ -1,0 +1,90 @@
+/**
+ * components/atoms/tag.css
+ * 
+ * Tag/Chip variant styles extracted from the monolithic index.html inline styles.
+ */
+
+.evidence-chip {
+    display: inline-block;
+    background: var(--accent-soft);
+    color: var(--accent-emerald);
+    padding: 0.2rem 0.5rem;
+    border-radius: 20px;
+    font-family: monospace;
+    font-size: 0.75rem;
+    margin-right: 0.3rem;
+    margin-bottom: 0.2rem;
+    cursor: pointer;
+    transition: all 0.15s ease;
+}
+
+.evidence-chip:hover {
+    background: var(--accent-soft);
+}
+
+.preset-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    background: var(--surface-2);
+    color: var(--accent-emerald);
+    border: 1px solid var(--accent-soft);
+    padding: 0.4rem 0.7rem;
+    border-radius: var(--border-radius-control);
+    font-size: 0.75rem;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.15s ease;
+}
+
+.preset-chip:hover {
+    background: var(--accent-soft);
+    border-color: var(--accent-emerald);
+}
+
+.preset-chip:focus-visible {
+    outline: 2px solid var(--accent-emerald);
+    outline-offset: 2px;
+}
+
+.evidence-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.375rem;
+    font-size: 0.75rem;
+    color: var(--accent-emerald);
+    text-decoration: none;
+    padding: 0.25rem 0.5rem;
+    border-radius: 10px;
+    background: var(--accent-soft);
+    transition: all 0.15s ease;
+}
+
+.evidence-link:hover {
+    background: var(--accent-soft);
+}
+
+.wb-evidence-id {
+    font-family: monospace;
+    font-size: 0.75rem;
+    color: var(--accent-emerald);
+    background: var(--accent-soft);
+    padding: 0.125rem 0.5rem;
+    border-radius: 10px;
+    white-space: nowrap;
+}
+
+.wb-check-content {
+    flex: 1;
+}
+
+.wb-check-question {
+    font-weight: 500;
+    color: var(--text-main);
+    margin: 0 0 0.25rem;
+}
+
+.wb-check-method {
+    font-size: 0.75rem;
+    color: var(--text-muted);
+}

@@ -1,0 +1,312 @@
+/**
+ * components/sql-tab.css
+ *
+ * SQL Queries tab: collapsible query cards with status, SQL, an inline-SVG
+ * evidence chart, and the sampled result rows.
+ */
+
+.wb-sql-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding-bottom: 12px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--border-color);
+}
+
+.wb-sql-header h3 {
+  color: var(--text);
+  font-size: var(--text-md);
+  font-weight: 650;
+}
+
+.wb-sql-count {
+  color: var(--text-3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.wb-sql-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* ---------- Card ---------- */
+
+.wb-sql-card {
+  overflow: hidden;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+}
+
+.wb-sql-card.open {
+  background: var(--surface);
+}
+
+.wb-sql-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: 10px 12px;
+  cursor: pointer;
+  user-select: none;
+  transition: background var(--transition-fast);
+}
+
+.wb-sql-card-header:hover {
+  background: var(--surface-3);
+}
+
+.wb-sql-card.open .wb-sql-card-header {
+  border-bottom: 1px solid var(--border-color);
+}
+
+.wb-sql-id {
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.wb-sql-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--text-3);
+  font-size: 11px;
+}
+
+.wb-sql-stat {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.wb-sql-warn {
+  color: var(--warning);
+}
+
+.wb-sql-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.wb-sql-status::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.wb-sql-status.ok {
+  color: var(--success);
+}
+
+.wb-sql-status.error {
+  color: var(--danger);
+}
+
+.wb-sql-toggle {
+  width: 16px;
+  height: 16px;
+  color: var(--text-3);
+  transition: transform var(--transition-fast);
+}
+
+.wb-sql-card.open .wb-sql-toggle {
+  transform: rotate(180deg);
+}
+
+/* ---------- Body ---------- */
+
+.wb-sql-body {
+  display: none;
+  padding: 14px;
+}
+
+.wb-sql-card.open .wb-sql-body {
+  display: block;
+}
+
+.wb-sql-query {
+  margin: 0 0 12px;
+  padding: 12px 14px;
+  overflow-x: auto;
+  background: var(--bg);
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre;
+}
+
+/* ---------- Evidence chart ---------- */
+
+.wb-sql-chart {
+  margin: 0 0 14px;
+  padding: 12px;
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  background: var(--surface-2);
+}
+
+.wb-chart-caption {
+  margin-bottom: 8px;
+  color: var(--text-3);
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.wb-chart {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.chart-label {
+  font-size: 10px;
+  fill: var(--text-2);
+}
+
+.chart-value {
+  font-size: 10px;
+  fill: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.chart-axis-label {
+  font-size: 10px;
+  fill: var(--text-3);
+}
+
+.chart-track {
+  fill: var(--surface-3);
+}
+
+.chart-bar {
+  fill: var(--data);
+}
+
+.chart-line {
+  fill: none;
+  stroke: var(--data);
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.chart-area {
+  fill: var(--data-soft);
+  stroke: none;
+}
+
+.chart-dot {
+  fill: var(--data);
+}
+
+.chart-axis {
+  stroke: var(--border-color);
+  stroke-width: 1;
+}
+
+/* ---------- Result table ---------- */
+
+.wb-sql-result {
+  margin-top: 4px;
+}
+
+.wb-sql-result-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+  color: var(--text-3);
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.wb-sql-result-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-3);
+  color: var(--text-3);
+  font-size: 10px;
+  letter-spacing: 0;
+}
+
+.wb-sql-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+}
+
+.wb-sql-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.wb-sql-table th,
+.wb-sql-table td {
+  padding: 8px 10px;
+  text-align: left;
+  white-space: nowrap;
+  border-bottom: 1px solid var(--border-color);
+}
+
+.wb-sql-table th {
+  position: sticky;
+  top: 0;
+  background: var(--surface-3);
+  color: var(--text-2);
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.wb-sql-table td {
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.wb-sql-table tr:last-child td {
+  border-bottom: none;
+}
+
+.wb-sql-error {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--danger-soft);
+  border-radius: 10px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}

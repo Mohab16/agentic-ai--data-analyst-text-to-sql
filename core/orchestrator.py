@@ -170,7 +170,7 @@ def execute(
                 artifacts=artifacts,
             )
 
-        context, truncated = build_context(step, artifacts, settings.context_budget)
+        context, truncated = build_context(step, artifacts, settings, settings.context_budget)
         state = replace(state, current_step=step.id)
 
         step_started = time.monotonic()

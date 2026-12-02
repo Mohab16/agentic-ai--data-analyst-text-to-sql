@@ -21,6 +21,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any
 
 from core.config import Settings
@@ -239,6 +240,11 @@ class Toolset:
 
         Every finite number that appears in a result row, keyed by query id, so a
         claim's numbers can be checked against the rows that produced them.
+
+        PostgreSQL returns ``NUMERIC``/``DECIMAL`` columns as
+        ``decimal.Decimal``, which is not a subclass of ``int`` or ``float``.
+        Decimal values are converted to float here; without this, a Postgres
+        investigation would have no numeric evidence at all.
         """
         index: dict[str, list[float]] = {}
         for query_id, result in self._results.items():
@@ -247,8 +253,14 @@ class Toolset:
                 for value in row:
                     if isinstance(value, bool):
                         continue
-                    if isinstance(value, (int, float)) and math.isfinite(float(value)):
-                        values.append(float(value))
+                    if not isinstance(value, (int, float, Decimal)):
+                        continue
+                    try:
+                        number = float(value)
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+                    if math.isfinite(number):
+                        values.append(number)
             index[query_id] = tuple(values)
         return index
 

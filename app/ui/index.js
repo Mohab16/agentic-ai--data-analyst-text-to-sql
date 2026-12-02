@@ -1,0 +1,331 @@
+/**
+ * index.js
+ * 
+ * Application entry point for the AI Data Analyst frontend.
+ * 
+ * Bootstraps the application by:
+ *   1. Initializing state hooks (use-view-state, use-query-state, use-progress-state)
+ *   2. Setting up event listeners for the existing UI
+ *   3. Loading trace list on initial page load
+ *   4. Handling investigation submission via the API client
+ * 
+ * The modular architecture uses:
+ *   - hooks/ - State management hooks
+ *   - api/client.js - Centralized API calls with normalized response shapes
+ *   - utils/dom.js - DOM helper functions
+ *   - components/ - Organism/molecule/atom components
+ *   - styles/ - CSS with CSS custom properties (design tokens)
+ *   - index.html - Existing HTML document (preserved)
+ */
+
+/**
+ * Guards against duplicate submissions.
+ * Set to true when a submission is in progress, false when the submission
+ * cycle (success, failure, or exception) completes.
+ * Distinct from apiInFlight — this is a synchronous guard that prevents
+ * a second submission from being started while one is already in progress.
+ */
+let submissionInProgress = false;
+let currentView = 'workbench';
+
+/* eslint-disable no-unused-vars */
+import { subscribe, init as initViewState } from './hooks/use-view-state.js';
+import { subscribe as subscribeQuery, setQuestion } from './hooks/use-query-state.js';
+import { subscribe as subscribeProgress, setRunning, finish as finishProgress, reset as resetProgress } from './hooks/use-progress-state.js';
+import { submitQuestion, incrementApiInFlight, decrementApiInFlight } from './api/client.js';
+import { initWorkbenchPage, switchView, resetWorkbench, switchWorkbenchTab, switchToTraces, renderAnswerFromResponse, showEmptyState, showAnswerBody } from './components/pages/workbench.v2.js';
+import { initTracesPage, loadTraceList as loadTracesPage, toggleStepCard, toggleRawJson, filterTraces, selectTrace, refreshTraceList } from './components/pages/traces.js';
+import { initNavigation } from './components/pages/navigation.js';
+import { initTheme, toggleTheme, subscribeTheme } from './hooks/use-theme.js';
+import { $ } from './utils/dom.js';
+import { showToast } from './utils/toast.js';
+
+// Expose functions required by modular HTML onclick handlers (evidence links, etc.)
+import { scrollToSql as sts, toggleSqlCard as tscSql } from './components/organisms/sql-tab.js';
+window.switchWorkbenchTab = switchWorkbenchTab;
+window.scrollToSql = sts;
+window.toggleSqlCard = tscSql;
+window.switchView = switchView;
+window.switchToTraces = switchToTraces;
+window.handleInvestigate = handleInvestigate;
+window.selectTrace = selectTrace;
+window.resetWorkbench = resetWorkbench;
+
+// Expose trace functions for inline HTML handlers
+window.filterTraces = filterTraces;
+window.refreshTraceList = refreshTraceList;
+window.toggleStepCard = toggleStepCard;
+window.toggleRawJson = toggleRawJson;
+
+// Module-scoped navigation lifecycle callback
+let tracesInitPromise = null;
+
+async function onNavigateToTraces() {
+  if (!tracesInitPromise) {
+    tracesInitPromise = initTracesPage({ onTraceSelect: selectTrace });
+    return tracesInitPromise;
+  }
+  // If initialization already completed, just reload the list
+  return loadTracesPage();
+}
+
+/**
+ * Initialize state hooks.
+ * Only called once on page load.
+ */
+function initAppState() {
+  // Initialize view state hook
+  initViewState();
+  
+  // View state management
+  const viewUnsubscribe = subscribe((state) => {
+    currentView = state.view;
+    // Update global state as needed
+  });
+
+  // Query state management
+  subscribeQuery((state) => {
+    // Update question input from state
+    const input = $('#question-input');
+    if (input && state.question !== undefined) {
+      input.value = state.question || '';
+    }
+    // Show/hide empty state based on whether there's a task ID
+    const emptyState = $('#empty-state');
+    const answerBody = $('#answer-body');
+    const taskIdEl = $('#task-id');
+    if (taskIdEl) {
+      if (taskIdEl.textContent !== 'No active task') {
+        // Show the answer body
+        showAnswerBody(emptyState, answerBody);
+      } else {
+        // Show the empty state
+        showEmptyState(emptyState, answerBody);
+      }
+    }
+  });
+
+  // Progress state management. `stepStatus` is the source of truth, so the
+  // final Answer step can actually render as done.
+  subscribeProgress((state) => {
+    const steps = document.querySelectorAll('.wb-progress-step');
+    const statuses = state.stepStatus || [];
+    steps.forEach((step, index) => {
+      step.classList.remove('active', 'running', 'done');
+      const status = statuses[index] || 'pending';
+      if (status === 'done') {
+        step.classList.add('done');
+      } else if (status === 'active' || status === 'running') {
+        step.classList.add('active');
+      }
+      const num = step.querySelector('.wb-step-num');
+      if (num) {
+        num.textContent = status === 'done' ? '✓' : String(index + 1);
+        num.style.fontSize = status === 'done' ? '0.65rem' : '';
+      }
+      step.setAttribute('aria-current', status === 'active' ? 'step' : 'false');
+    });
+
+    const fill = $('#progress-fill');
+    if (fill) {
+      const pct = state.progressPct ?? ((state.currentStep + 1) / 3) * 100;
+      fill.style.width = pct + '%';
+    }
+
+    const progressBar = $('#progress-steps');
+    if (progressBar) {
+      progressBar.setAttribute('aria-valuenow', state.currentStep + 1);
+    }
+
+    const status = document.getElementById('progress-status');
+    if (status) {
+      const labels = ['Plan', 'Execute', 'Answer'];
+      const allDone =
+        statuses.length === 3 && statuses.every((value) => value === 'done');
+      if (allDone) {
+        status.textContent = 'Complete';
+        status.dataset.state = 'complete';
+      } else if (state.isRunning) {
+        status.textContent = `Running · ${labels[state.currentStep] || 'Plan'}`;
+        status.dataset.state = 'running';
+      } else {
+        status.textContent = 'Ready';
+        status.dataset.state = 'ready';
+      }
+    }
+  });
+}
+
+/**
+ * Handle investigation submission.
+ * Uses the API client submitQuestion function and adapts the response.
+ * 
+ * @param {Event} event - The click event from the investigate button
+ */
+async function handleInvestigate(event) {
+  event.preventDefault();
+
+  const questionInput = $('#question-input');
+  const question = questionInput ? questionInput.value.trim().slice(0, 200) : '';
+
+  if (!question) {
+    showToast('Enter a question to start an investigation.', {
+      type: 'warning',
+      title: 'Question required',
+    });
+    return;
+  }
+
+  // Synchronous guard — prevents duplicate submissions.
+  // Check before any asynchronous work begins.
+  if (submissionInProgress) return;
+  submissionInProgress = true;
+
+  // Clear the previous investigation and reveal the results area before the
+  // first step runs. Without this, the answer is rendered into a container
+  // that is still display:none from resetWorkbench().
+  resetWorkbench();
+  const resultsArea = $('#results-area');
+  if (resultsArea) {
+    resultsArea.classList.add('wb-loading');
+    resultsArea.setAttribute('aria-busy', 'true');
+    resultsArea.style.display = 'flex';
+    const reduceMotion =
+      window.matchMedia &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    resultsArea.scrollIntoView({
+      behavior: reduceMotion ? 'auto' : 'smooth',
+      block: 'start',
+    });
+  }
+
+  // Show loading state
+  const askBtn = $('#ask-btn');
+  if (askBtn) {
+    askBtn.disabled = true;
+    askBtn.classList.add('loading');
+  }
+  incrementApiInFlight();
+
+  try {
+    // Initialize progress via hook
+    resetProgress();
+    setRunning(true);
+
+    // Submit the question via the API client
+    const result = await submitQuestion(question);
+
+    if (result.success) {
+      // A completed run marks all three steps done and fills the bar.
+      finishProgress();
+
+      // Render the answer using modular implementation
+      renderAnswerFromResponse(result.data);
+    } else {
+      showToast(result.error || 'An investigation failed. Please try again.', {
+        type: 'error',
+        title: 'Investigation failed',
+        timeout: 10000,
+      });
+      resetWorkbench();
+    }
+  } catch (err) {
+    console.error('[handleInvestigate] Error:', err);
+    showToast('Network error: ' + err.message, {
+      type: 'error',
+      title: 'Network error',
+      timeout: 10000,
+    });
+    resetProgress();
+  } finally {
+    decrementApiInFlight();
+    submissionInProgress = false;
+    if (resultsArea) {
+      resultsArea.classList.remove('wb-loading');
+      resultsArea.removeAttribute('aria-busy');
+    }
+    if (askBtn) {
+      askBtn.disabled = false;
+      askBtn.classList.remove('loading');
+    }
+  }
+}
+
+// Expose handleInvestigate globally for inline script compatibility
+// (already done above)
+
+/**
+ * Wire the theme toggle and keep its icon/label in sync with the theme.
+ */
+function initThemeToggle() {
+  const button = document.getElementById('theme-toggle');
+  const icon = document.getElementById('theme-icon');
+  if (!button || !icon) return;
+
+  const render = (theme) => {
+    const goingTo = theme === 'dark' ? 'light' : 'dark';
+    icon.setAttribute('href', theme === 'dark' ? '#i-sun' : '#i-moon');
+    button.setAttribute('aria-label', `Switch to ${goingTo} theme`);
+    button.setAttribute('title', `Switch to ${goingTo} theme`);
+  };
+
+  subscribeTheme(render);
+  button.addEventListener('click', () => toggleTheme());
+}
+
+// =============================================
+// Bootstrap
+// =============================================
+
+initTheme();
+initThemeToggle();
+
+// Phase 2A: Safe bootstrap - initialize hooks only, preserve inline handlers
+initAppState();
+
+// Initialize navigation (navbar, health pulse, first progress step)
+initNavigation({
+  onViewChange: (view) => {
+    if (view === 'workbench') {
+      resetWorkbench();
+    }
+  }
+});
+
+// Initialize the workbench page with modular query panel integration.
+// This registers initQueryPanel() listeners that handle preset chips and
+// the ask button, working alongside (not conflicting with) the existing
+// inline script handlers.
+initWorkbenchPage({
+  onInvestigate: handleInvestigate,
+  onPresetSelect: (presetId) => {
+    const map = {
+      'revenue-drop': 'Why did our revenue drop this month?',
+      'top-returns': 'Which product category has the highest return rate?',
+      'region-fashion': 'What is the monthly order breakdown by region?',
+    };
+    const question = map[presetId];
+    if (question) {
+      setQuestion(question);
+    }
+  },
+  onViewChange: (view) => {
+    if (view === 'workbench') {
+      resetWorkbench();
+    }
+  },
+  onNavigateToTraces,
+  presets: [
+    { id: 'revenue-drop', question: 'Why did our revenue drop this month?' },
+    { id: 'top-returns', question: 'Which product category has the highest return rate?' },
+    { id: 'region-fashion', question: 'What is the monthly order breakdown by region?' },
+  ]
+});
+
+// Expose selectTrace globally for Inspect button (inline handler in index.html:2220)
+window.selectTrace = selectTrace;
+
+/**
+ * Expose switchView for navbar tabs
+ */
+window.switchView = switchView;

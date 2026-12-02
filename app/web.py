@@ -41,6 +41,20 @@ os.makedirs(ui_dir, exist_ok=True)
 app.mount("/ui", StaticFiles(directory=ui_dir, html=True), name="ui")
 
 
+@app.middleware("http")
+async def revalidate_ui_assets(request, call_next):
+    """Force browsers to revalidate the UI bundle instead of serving stale JS.
+
+    The frontend is versioned with ``?v=`` query strings, but those were not
+    bumped for every module across the refactor. ``no-cache`` keeps caching
+    correct: unchanged files still answer 304, changed files are re-fetched.
+    """
+    response = await call_next(request)
+    if request.url.path.startswith("/ui/"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
+
+
 @app.get("/", include_in_schema=False)
 async def root():
     return RedirectResponse(url="/ui/")

@@ -24,7 +24,7 @@ from core.utils import is_slug as _is_slug
 from llm.base import LLMClient, LLMError, LLMRequest, Message
 
 _GRANULARITIES = frozenset({"day", "week", "month"})
-_TEXT_LIMIT = 200
+_TEXT_LIMIT = 500
 _DIMENSION_LIMIT = 40
 _MAX_DIMENSIONS = 6
 

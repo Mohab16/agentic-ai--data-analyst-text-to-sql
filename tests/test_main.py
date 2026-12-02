@@ -27,6 +27,7 @@ QUESTION = "Why did our revenue drop this month?"
 
 PLAN_PAYLOAD = {
     "metric_definition": "revenue = SUM(order_items.line_total) for completed orders",
+    "metric_type": "gross",
     "timeframe": {
         "start": "2026-10-01",
         "end": "2026-10-31",
@@ -47,7 +48,7 @@ PLAN_PAYLOAD = {
 }
 
 
-_MOCK_COMPLETED_ORDERS = 2797
+_MOCK_COMPLETED_ORDERS = 2631
 
 ANSWER_PAYLOAD = {
     "headline": "Completed orders rose.",
@@ -434,10 +435,11 @@ def call_execute(sql: str, *, call_id: str = "call_1") -> LLMResponse:
     )
 
 
-# The mock warehouse (seed 7) returns 5982 completed orders. Every scripted finding
+# The mock warehouse (seed 7, 12 months, as of 2026-12-02) returns 2631
+# completed orders. Every scripted finding
 # must cite a number that actually appears in that row, or the investigator's
 # number validator rejects it (Phase 8).
-_MOCK_COMPLETED_ORDERS = 2797
+_MOCK_COMPLETED_ORDERS = 2631
 
 
 def findings_reply(
@@ -511,7 +513,7 @@ def test_a_question_json_carries_the_evidence(
     assert main(["--json", QUESTION]) == EXIT_OK
     payload = json.loads(capsys.readouterr().out)
     assert payload["plan"]["metric_definition"].startswith("revenue")
-    assert payload["investigation"]["findings"][0]["numbers"] == {"orders": 2797.0}
+    assert payload["investigation"]["findings"][0]["numbers"] == {"orders": 2631.0}
     queries = payload["investigation"]["queries"]
     assert len(queries) == 1
     assert queries[0]["status"] == "ok"

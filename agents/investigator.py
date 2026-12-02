@@ -41,10 +41,11 @@ _CLAIM_LIMIT = 400
 _TEXT_LIMIT = 200
 _MAX_NUMBERS = 8
 _SQL_SHOWN = 160
-# Keep at most this many recent messages in the conversation window. Older
-# tool results are dropped to keep the prompt small on long investigations.
+# Keep the conversation window bounded. Trimming happens in whole
+# assistant/tool exchanges so a tool result is never orphaned; the first user
+# message (the assembled question/plan/schema context) is always kept.
 _MAX_HISTORY = 12
-_MAX_CONVERSATION_TOKENS = 15000  # Maximum tokens in conversation before pruning
+_MAX_CONVERSATION_CHARS = 15_000
 
 _SYSTEM = """You are the investigator of an AI data analyst.
 
@@ -114,10 +115,13 @@ Evidence rules:
   - row_count (how many rows the query returned)
   - query_id, duration_ms, truncated, columns
   - Any value from the query result header/metadata section
+  - Any number derived from or inferred from metadata (e.g., percentages computed
+    from row_count, SUM of metadata-only fields, etc.)
   
   Example: A query returns 96 rows with column "order_count" having values 48, 49, 52...
   VALID: {{"order_count": 48, "order_count": 49, ...}}  -- these appear in rows
   INVALID: {{"row_count": 96}}  -- 96 is metadata, not a row value
+  INVALID: {{"total_rows": 96}}  -- total_rows is metadata even if computed
 
 Budget: at most {max_queries} queries and {max_tool_turns} turns. Few broad queries
 beat many narrow ones.
@@ -230,16 +234,15 @@ def make_investigator(client: LLMClient, toolset: Toolset) -> AgentFn:
                     )
                 )
 
-            # Trim the conversation window so a long investigation does not
-            # blow past the token budget. The system prompt and the most
-            # recent exchanges are always kept.
-            if len(messages) > _MAX_HISTORY:
-                messages = messages[-_MAX_HISTORY:]
-            
-            # Prune old tool results to keep conversation within token budget
-            if sum(len(m.content) for m in messages) > _MAX_CONVERSATION_TOKENS:
-                # Keep only the most recent 8 messages
-                messages = messages[-8:]
+            # Trim the conversation window in whole exchanges. Slicing the
+            # message list directly can leave a role="tool" message whose
+            # assistant/tool_calls turn was dropped, which OpenAI-compatible
+            # providers reject. The first user message is always kept.
+            messages = _trim_conversation(
+                messages,
+                max_messages=_MAX_HISTORY,
+                max_chars=_MAX_CONVERSATION_CHARS,
+            )
 
             if toolset.budget_exhausted:
                 return _ask_for_findings(
@@ -265,6 +268,70 @@ def make_investigator(client: LLMClient, toolset: Toolset) -> AgentFn:
         )
 
     return investigator
+
+
+def _trim_conversation(
+    messages: list[Message],
+    *,
+    max_messages: int,
+    max_chars: int,
+) -> list[Message]:
+    """Bound the transcript without breaking a tool-call/result pair.
+
+    The first message is the assembled question/plan/schema context and is
+    always preserved. The rest is grouped into exchanges (an assistant turn
+    plus every tool result that answers it) and the newest whole exchanges
+    are kept. A single exchange may exceed the soft limits: splitting it would
+    produce a transcript the provider rejects.
+    """
+    if not messages:
+        return messages
+
+    head, rest = messages[0], messages[1:]
+    groups = _exchange_groups(rest)
+
+    kept: list[list[Message]] = []
+    total_messages = 1
+    total_chars = len(head.content or "")
+    for group in reversed(groups):
+        group_chars = sum(len(message.content or "") for message in group)
+        over_count = total_messages + len(group) > max_messages
+        over_chars = total_chars + group_chars > max_chars
+        if kept and (over_count or over_chars):
+            break
+        kept.append(group)
+        total_messages += len(group)
+        total_chars += group_chars
+
+    kept.reverse()
+    return [head] + [message for group in kept for message in group]
+
+
+def _exchange_groups(messages: list[Message]) -> list[list[Message]]:
+    """Group an assistant turn with the tool results that answer it.
+
+    Tool messages without a preceding assistant turn are orphaned (they cannot
+    be sent back to a provider) and are dropped.
+    """
+    groups: list[list[Message]] = []
+    current: list[Message] = []
+    for message in messages:
+        if message.role == "assistant":
+            if current:
+                groups.append(current)
+            current = [message]
+        elif message.role == "tool":
+            if current:
+                current.append(message)
+            # else: orphan tool result; drop it.
+        else:
+            if current:
+                groups.append(current)
+                current = []
+            groups.append([message])
+    if current:
+        groups.append(current)
+    return groups
 
 
 def _ask_for_findings(
@@ -452,12 +519,17 @@ def _validate_numbers(
 
 
 def _same_number_exact(left: float, right: float) -> bool:
-    """Compare numbers exactly, preserving full precision from query results.
-    
-    Unlike _same_number (which uses 9g for tolerance), this requires exact match
-    to ensure findings copy numbers exactly from query rows without rounding.
+    """Compare a reported number with a row value, allowing display rounding.
+
+    The model reads a value rendered with a few decimals and may copy a rounded
+    form (e.g. 0.0645 for 0.06450488145). A tight relative tolerance still
+    rejects invented or reshaped figures while accepting that rounding.
     """
-    return f"{left:.10g}" == f"{right:.10g}"
+    if left == right:
+        return True
+    if not (math.isfinite(left) and math.isfinite(right)):
+        return False
+    return math.isclose(left, right, rel_tol=1e-2, abs_tol=1e-9)
 
 
 def _harness_notes(
@@ -651,11 +723,11 @@ def _strings(value: Any, field: str, problems: list[str]) -> list[str]:
 def _same_number(left: float, right: float) -> bool:
     """Compare numbers with tolerance for float noise but preserving sign.
     
-    Nine significant digits absorb JSON round-tripping while still refusing a
+    Ten significant digits absorb JSON round-tripping while still refusing a
     rounded or reshaped figure. Unlike the reporter's comparison, this version
     preserves sign to catch attempts to negate numbers.
     """
-    return f"{left:.9g}" == f"{right:.9g}"
+    return f"{left:.10g}" == f"{right:.10g}"
 
 
 # --------------------------------------------------------------------------

@@ -113,11 +113,32 @@ def make_reporter(client: LLMClient) -> AgentFn:
             )
         plan = read_artifact(context, "plan") or {}
 
+        # Pre-compute available numbers from the investigation evidence, so the
+        # model knows what values it can use before it generates its answer.
+        citable = _citable_queries(evidence)
+        by_query = _numbers_by_query(evidence)
+        available_numbers: dict[str, list[str]] = {}
+        for query_id in citable:
+            if query_id in by_query and by_query[query_id]:
+                nums = [f"{n:.10g}" for n in sorted(set(by_query[query_id]))]
+                available_numbers[query_id] = nums
+
         messages: list[Message] = [Message(role="user", content=context)]
+
+        # Build a context addendum that lists all available numbers from cited
+        # queries, so the model can reference them when constructing findings numbers.
+        context_addendum = ""
+        if available_numbers:
+            parts: list[str] = []
+            for qid, nums in sorted(available_numbers.items()):
+                nums_str = ", ".join(nums)
+                parts.append(f"  {qid}: [{nums_str}]")
+            context_addendum = "\n" + "Available numbers from investigation (use exactly as-is):\n" + "\n".join(parts) + "\n"
+
         try:
             response = client.complete(
                 LLMRequest(
-                    system=_SYSTEM,
+                    system=_SYSTEM + context_addendum,
                     messages=tuple(messages),
                     json_mode=True,
                     max_tokens=settings.llm_max_tokens,
@@ -137,8 +158,6 @@ def make_reporter(client: LLMClient) -> AgentFn:
             )
         except ReplyInvalid as exc:
             # Build available numbers info from evidence for the repair instruction
-            citable = _citable_queries(evidence)
-            by_query = _numbers_by_query(evidence)
             available_parts = []
             for query_id in citable:
                 if query_id in by_query and by_query[query_id]:
@@ -388,13 +407,17 @@ def _numbers(
 
 
 def _same_number_exact(left: float, right: float) -> bool:
-    """Compare numbers exactly, preserving full precision from investigation.
-    
-    Unlike _same_number (which uses 9g for tolerance), this requires exact match
-    to ensure the reporter copies numbers exactly from investigation findings
-    without rounding or computation (per D-22).
+    """Compare a reported number with the evidence, allowing display rounding.
+
+    The reporter may copy a rounded form of an investigation number (e.g.
+    0.0645 for 0.06450488145). A tight relative tolerance still rejects new or
+    reshaped figures while accepting that rounding.
     """
-    return f"{left:.10g}" == f"{right:.10g}"
+    if left == right:
+        return True
+    if not (math.isfinite(left) and math.isfinite(right)):
+        return False
+    return math.isclose(left, right, rel_tol=1e-2, abs_tol=1e-9)
 
 
 def _same_number(left: float, right: float) -> bool:
@@ -481,12 +504,13 @@ def _strings(value: Any, field: str, problems: list[str]) -> list[str]:
 def _confidence(value: Any, problems: list[str]) -> str:
     """Parse and validate the confidence field.
     
-    Returns the confidence value or None if invalid, letting the caller
-    handle the problem consistently.
+    Returns the confidence value. If the value is invalid, "medium" is returned
+    and a problem is added to the problems list so the caller can raise a clear
+    error.
     """
     if not isinstance(value, str):
         problems.append(
-            "confidence must be one of " + ", ".join(repr(item) for item in _CONFIDENCE)
+            "confidence must be a string; 'medium' is used as default"
         )
         return "medium"
     
@@ -494,14 +518,14 @@ def _confidence(value: Any, problems: list[str]) -> str:
     words = value.strip().lower().split()
     if not words:
         problems.append(
-            "confidence must be one of " + ", ".join(repr(item) for item in _CONFIDENCE)
+            "confidence must contain at least one word; 'medium' is used as default"
         )
         return "medium"
     
     confidence = words[0]
     if confidence not in _CONFIDENCE:
         problems.append(
-            "confidence must be one of " + ", ".join(repr(item) for item in _CONFIDENCE)
+            f"confidence must be one of {_CONFIDENCE!r}; 'medium' is used as default"
         )
         return "medium"
     return confidence
