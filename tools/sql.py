@@ -26,7 +26,7 @@ from db.guard import GuardRejection, guard
 ExecuteSqlTool = Callable[[str], QueryResult | ToolError]
 ErrorDetailsTool = Callable[[str], str | ToolError]
 
-_CELL_WIDTH = 40
+_CELL_WIDTH = 24
 _DETAIL_WIDTH = 500
 
 _EXECUTE_SQL_DOC = """Execute exactly one read-only SQL query and return its rows.
@@ -137,15 +137,20 @@ def make_error_details_tool(database: Database) -> ErrorDetailsTool:
     return get_query_error_details
 
 
-_SAMPLE_ROWS = 5
+_SAMPLE_ROWS = 3
+# A small breakdown (a category table, a monthly series) is the answer, not a
+# sample. Cutting it to three rows hides the rest from the model, so show every
+# row up to this count and sample only larger results.
+_FULL_ROWS_LIMIT = 12
 
 
 def render_query_result(result: QueryResult, *, cell_width: int = _CELL_WIDTH) -> str:
     """The text form a model reads. Facts first, rows last, no markup dialects.
 
-    Only a small sample of rows is sent to the model. The full result is kept
-    in the evidence trail for later citation; the model does not need hundreds
-    of rows to form a finding.
+    Small results are shown in full so the model can read every row it asked
+    for. Large results are sampled: the full result is kept in the evidence
+    trail, and the model should aggregate in SQL rather than read hundreds of
+    rows.
     """
     truncated = (
         "yes - cut at the row cap, so aggregate in SQL instead of fetching raw rows"
@@ -162,18 +167,20 @@ def render_query_result(result: QueryResult, *, cell_width: int = _CELL_WIDTH) -
         f"duration_ms: {result.duration_ms}",
     ]
     if result.rows:
-        sample = result.rows[:_SAMPLE_ROWS]
-        lines.append(
-            f"sample (first {len(sample)} of {result.row_count} rows):"
-        )
+        show_all = result.row_count <= _FULL_ROWS_LIMIT
+        sample = result.rows if show_all else result.rows[:_SAMPLE_ROWS]
+        if show_all:
+            lines.append(f"rows ({len(sample)}):")
+        else:
+            lines.append(f"sample (first {len(sample)} of {result.row_count} rows):")
         lines.append(" | ".join(result.columns))
         for row in sample:
             lines.append(
                 " | ".join(_cell(value, cell_width) for value in row)
             )
-        if result.row_count > _SAMPLE_ROWS:
+        if not show_all:
             lines.append(
-                f"({result.row_count - _SAMPLE_ROWS} more rows - use aggregate "
+                f"({result.row_count - len(sample)} more rows - use aggregate "
                 "functions in SQL to summarize instead of fetching raw rows)"
             )
     else:

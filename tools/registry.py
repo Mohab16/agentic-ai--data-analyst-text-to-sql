@@ -82,6 +82,9 @@ class Toolset:
         self.refused = 0
         self._rejections = 0
         self._results: dict[str, QueryResult] = {}
+        # Normalised statements that reached the database. Re-issuing one adds no
+        # evidence, so it is refused without charging the query budget.
+        self._executed_sql: set[str] = set()
 
     @property
     def specs(self) -> tuple[ToolSpec, ...]:
@@ -129,10 +132,20 @@ class Toolset:
         if blocked is not None:
             return blocked
 
+        normalized = _normalise_sql(sql)
+        if normalized in self._executed_sql:
+            return self._not_run(
+                sql,
+                "this is a statement you already ran; repeating it adds no "
+                "evidence. Change it to test something new, or use the rows you "
+                "already have",
+            )
+
         outcome = self._execute(sql)
         rejected = isinstance(outcome, ToolError) and outcome.kind == "rejected"
         if not rejected:
             self.queries_used += 1
+            self._executed_sql.add(normalized)
 
         if isinstance(outcome, ToolError):
             self.failures += 1
@@ -263,6 +276,11 @@ class Toolset:
                         values.append(number)
             index[query_id] = tuple(values)
         return index
+
+
+def _normalise_sql(sql: str) -> str:
+    """A statement's identity: ignore case, whitespace, and a trailing semicolon."""
+    return " ".join(sql.strip().rstrip(";").split()).lower()
 
 
 def _as_outcome(result: str | ToolError) -> ToolOutcome:

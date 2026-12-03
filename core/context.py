@@ -13,12 +13,13 @@ from typing import Any
 from core.types import AgentResult, Step
 from core.utils import is_slug, truncate_text
 
-# Agent-specific context budgets to reduce token usage
-# These values are kept here to avoid circular imports with core.orchestrator
+# Agent-specific context budgets (characters). The planner only needs the
+# question and schema, the investigator carries a tool transcript, and the
+# reporter needs the findings but not every query preview.
 AGENT_CONTEXT_BUDGETS = {
-    "planner": 20_000,  # 20KB
-    "investigator": 30_000,  # 30KB
-    "reporter": 25_000,  # 25KB
+    "planner": 6_000,
+    "investigator": 10_000,
+    "reporter": 10_000,
 }
 
 _ARTIFACT_MARKER = "[artifact: "
@@ -47,46 +48,106 @@ def build_context(
         # Apply evidence limits from settings to reduce token usage
         limit = settings.evidence_limits.get(artifact_id, 6)
         if limit > 0 and artifact.data:
-            parts.append(f"[artifact: {artifact_id}]\n{render_artifact_limited(artifact, limit)}")
+            parts.append(
+                f"[artifact: {artifact_id}]\n"
+                f"{render_artifact_limited(artifact, limit, artifact_id)}"
+            )
         else:
             parts.append(f"[artifact: {artifact_id}]\n{render_artifact(artifact)}")
     return truncate("\n\n".join(parts), budget)
 
 
-def render_artifact(artifact: AgentResult) -> str:
-    """Structured payload first, text second. Truncation may cut the text.
+def _json(data: Any) -> str:
+    """Compact single-line JSON: no indentation, deterministic key order."""
+    return json.dumps(data, ensure_ascii=False, sort_keys=True)
 
-    The structured half is what downstream agents read back with `read_artifact`,
-    so it goes first and the head-heavy truncation keeps it intact.
+
+def render_artifact(artifact: AgentResult) -> str:
+    """One representation per artifact: structured JSON when there is a payload.
+
+    Sending both the structured payload and the rendered prose doubled the size
+    of every context. Agents that need the machine half read it back with
+    `read_artifact`; the prose half is only used when there is no payload.
     """
     if not artifact.data:
         return artifact.text
-    payload = json.dumps(artifact.data, ensure_ascii=False, sort_keys=True, indent=2)
-    if not artifact.text:
-        return f"[structured]\n{payload}"
-    return f"[structured]\n{payload}\n\n{artifact.text}"
+    return f"[structured]\n{_json(artifact.data)}"
 
 
-def render_artifact_limited(artifact: AgentResult, limit: int) -> str:
-    """Render artifact with evidence truncation for agents receiving large evidence sets.
-    
-    Summarizes structured data and limits text to reduce token usage.
-    
-    Args:
-        artifact: The artifact to render
-        limit: Maximum number of queries/evidence items to include
-        
-    Returns:
-        str: the rendered artifact
+def render_artifact_limited(
+    artifact: AgentResult, limit: int, artifact_id: str = ""
+) -> str:
+    """Render an artifact with its structured payload actually limited.
+
+    The investigation payload is the one that grows: it carries every query,
+    its SQL and a preview. The reporter only needs the findings and the queries
+    those findings cite, so the rest is dropped and previews are capped.
     """
     if not artifact.data:
-        return artifact.text[:limit]
-    payload = json.dumps(artifact.data, ensure_ascii=False, sort_keys=True, indent=2)
-    if not artifact.text:
-        return f"[structured]\n{payload}\n\n[truncated: {len(payload)} chars of structured payload]"
-    # Limit text to keep within budget while preserving key information
-    truncated_text = artifact.text[:limit * 2]  # Allow some text for readability
-    return f"[structured]\n{payload}\n\nText truncated to {limit} items max"
+        return artifact.text[:2_000]
+
+    data = artifact.data
+    if artifact_id == "investigate":
+        data = _slim_investigation(data, limit)
+    return f"[structured]\n{_json(data)}"
+
+
+def _slim_investigation(data: dict[str, Any], limit: int) -> dict[str, Any]:
+    """Findings + the queries they cite, capped at `limit` queries."""
+    findings = data.get("findings")
+    if not isinstance(findings, list):
+        findings = []
+    queries = data.get("queries")
+    if not isinstance(queries, list):
+        queries = []
+
+    cited: set[str] = set()
+    for finding in findings:
+        if not isinstance(finding, dict):
+            continue
+        for query_id in finding.get("evidence_query_ids") or []:
+            cited.add(str(query_id))
+
+    kept: list[dict[str, Any]] = []
+    for record in queries:
+        if not isinstance(record, dict):
+            continue
+        query_id = str(record.get("id"))
+        # Keep cited queries (their ids back the answer) and failures (they
+        # explain limitations), but drop un-cited successes. Row previews are
+        # not needed: the reporter validates against the findings' numbers.
+        if query_id in cited or record.get("status") != "ok":
+            kept.append(_slim_query(record))
+
+    if not kept:
+        kept = [
+            _slim_query(record)
+            for record in queries[:limit]
+            if isinstance(record, dict)
+        ]
+
+    return {
+        "findings": findings,
+        "queries": kept[: max(1, limit)],
+        "notes": data.get("notes") or [],
+        "open_questions": data.get("open_questions") or [],
+        "stop_reason": data.get("stop_reason"),
+    }
+
+
+def _slim_query(record: dict[str, Any]) -> dict[str, Any]:
+    sql = record.get("sql") or ""
+    return {
+        "id": record.get("id"),
+        "status": record.get("status"),
+        "sql": sql[:400],
+        "row_count": record.get("row_count"),
+        "duration_ms": record.get("duration_ms"),
+        "truncated": record.get("truncated"),
+        "columns": record.get("columns"),
+        "error_kind": record.get("error_kind"),
+        "error_message": record.get("error_message"),
+    }
 
 
 def read_artifact(context: str, artifact_id: str) -> dict[str, Any] | None:

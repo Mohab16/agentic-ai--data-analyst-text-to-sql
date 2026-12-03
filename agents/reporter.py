@@ -30,15 +30,17 @@ from core.context import read_artifact
 from core.orchestrator import AgentFn
 from core.types import AgentResult, AnswerFinding, FinalAnswer, to_dict
 from core.utils import is_slug as _is_slug
+from core.utils import slugify as _slugify
 from llm.base import LLMClient, LLMError, LLMRequest, Message
 
-_HEADLINE_LIMIT = 100
+_HEADLINE_LIMIT = 160
 _ANSWER_LIMIT = 2000
 _FINDINGS_MAX = 10
 _CLAIM_LIMIT = 600
 _TEXT_LIMIT = 300
-_MAX_NUMBERS = 8
+_MAX_NUMBERS = 12
 _CONFIDENCE = ("low", "medium", "high")
+_REPORTER_MAX_TOKENS = 3_500
 
 _SYSTEM = """You are the reporter of an AI data analyst.
 
@@ -141,7 +143,7 @@ def make_reporter(client: LLMClient) -> AgentFn:
                     system=_SYSTEM + context_addendum,
                     messages=tuple(messages),
                     json_mode=True,
-                    max_tokens=settings.llm_max_tokens,
+                    max_tokens=min(settings.llm_max_tokens, _REPORTER_MAX_TOKENS),
                 )
             )
         except LLMError as exc:
@@ -191,7 +193,7 @@ def make_reporter(client: LLMClient) -> AgentFn:
                         system=_SYSTEM,
                         messages=tuple(repair),
                         json_mode=True,
-                        max_tokens=settings.llm_max_tokens,
+                        max_tokens=min(settings.llm_max_tokens, _REPORTER_MAX_TOKENS),
                     )
                 )
             except LLMError as error:
@@ -385,15 +387,17 @@ def _numbers(
     allowed = [number for query_id in cited for number in by_query.get(query_id, ())]
     numbers: dict[str, float] = {}
     for key, raw in value.items():
-        if not isinstance(key, str) or not _is_slug(key):
-            problems.append(f"{where}.numbers keys must match [a-z][a-z0-9_]*")
-            continue
         if isinstance(raw, bool) or not isinstance(raw, (int, float)):
             problems.append(f"{where}.numbers[{key!r}] must be a number")
             continue
         if not math.isfinite(float(raw)):
             problems.append(f"{where}.numbers[{key!r}] must be finite")
             continue
+        name = key if isinstance(key, str) and _is_slug(key) else _slugify(key)
+        if not name:
+            continue
+        while name in numbers:
+            name += "_x"
         if not any(_same_number_exact(float(raw), number) for number in allowed):
             available = ", ".join(f"{number:.10g}" for number in sorted(set(allowed)))
             problems.append(
@@ -402,7 +406,7 @@ def _numbers(
                 f"{available or 'none'}"
             )
             continue
-        numbers[key] = float(raw)
+        numbers[name] = float(raw)
     return numbers
 
 
@@ -438,7 +442,7 @@ def _check_confidence(
     problems: list[str],
 ) -> None:
     if confidence not in _CONFIDENCE:
-        return  # already reported by _confidence
+        return  # unreachable now: _confidence only returns a known level
     stop_reason = evidence.get("stop_reason")
     evidence_findings = evidence.get("findings")
     count = len(evidence_findings) if isinstance(evidence_findings, list) else 0
@@ -470,9 +474,19 @@ def _headline(value: Any, problems: list[str]) -> str:
         return ""
     headline = " ".join(value.split())
     if len(headline) > _HEADLINE_LIMIT:
-        problems.append(f"headline is longer than {_HEADLINE_LIMIT} characters")
-        headline = headline[:_HEADLINE_LIMIT]
+        # A long headline is a presentation problem, not a correctness one:
+        # trim it at a word boundary rather than spend a repair turn on it.
+        headline = _trim_words(headline, _HEADLINE_LIMIT)
     return headline
+
+
+def _trim_words(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    cut = text[:limit].rstrip()
+    if " " in cut:
+        cut = cut[: cut.rfind(" ")]
+    return cut.rstrip()
 
 
 def _prose(value: Any, problems: list[str]) -> str:
@@ -502,33 +516,18 @@ def _strings(value: Any, field: str, problems: list[str]) -> list[str]:
 
 
 def _confidence(value: Any, problems: list[str]) -> str:
-    """Parse and validate the confidence field.
-    
-    Returns the confidence value. If the value is invalid, "medium" is returned
-    and a problem is added to the problems list so the caller can raise a clear
-    error.
+    """Parse the confidence field, defaulting safely.
+
+    A missing or unrecognised confidence is not worth a repair turn: "medium" is
+    the conservative default the system already falls back to, and the semantic
+    check in `_check_confidence` still rejects it when the evidence demands
+    "low". Only a value that parses to one of the three levels is trusted.
     """
-    if not isinstance(value, str):
-        problems.append(
-            "confidence must be a string; 'medium' is used as default"
-        )
-        return "medium"
-    
-    # Extract the first word (handles "high confidence", "HIGH", etc.)
-    words = value.strip().lower().split()
-    if not words:
-        problems.append(
-            "confidence must contain at least one word; 'medium' is used as default"
-        )
-        return "medium"
-    
-    confidence = words[0]
-    if confidence not in _CONFIDENCE:
-        problems.append(
-            f"confidence must be one of {_CONFIDENCE!r}; 'medium' is used as default"
-        )
-        return "medium"
-    return confidence
+    if isinstance(value, str):
+        words = value.strip().lower().split()
+        if words and words[0] in _CONFIDENCE:
+            return words[0]
+    return "medium"
 
 
 # --------------------------------------------------------------------------

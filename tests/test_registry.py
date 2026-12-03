@@ -86,6 +86,21 @@ def test_the_recorded_sql_is_the_statement_that_ran(toolset: Toolset) -> None:
     assert outcome.record.sql == "SELECT 1 AS one"
 
 
+def test_a_repeated_statement_is_refused_without_charging_the_budget(
+    toolset: Toolset,
+) -> None:
+    first = toolset.call(call("execute_sql", {"sql": "SELECT 1 AS one"}))
+    assert first.ok is True
+    # Same statement modulo case/whitespace/trailing semicolon.
+    again = toolset.call(call("execute_sql", {"sql": "  select 1 as one ; "}))
+    assert again.ok is False
+    assert "already ran" in again.text
+    assert toolset.queries_used == 1
+    assert toolset.refused == 1
+    assert again.record is not None
+    assert again.record.error_kind == "not_run"
+
+
 def test_a_result_preview_is_bounded(toolset: Toolset, settings: Settings) -> None:
     outcome = toolset.call(call("execute_sql", {"sql": "SELECT * FROM order_items LIMIT 40"}))
     assert outcome.record is not None

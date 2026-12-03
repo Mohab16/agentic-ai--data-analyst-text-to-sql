@@ -21,12 +21,25 @@ from core.config import Settings
 from core.orchestrator import AgentFn
 from core.types import AgentResult, Check, InvestigationPlan, Timeframe, to_dict
 from core.utils import is_slug as _is_slug
+from core.utils import slugify as _slugify
 from llm.base import LLMClient, LLMError, LLMRequest, Message
 
 _GRANULARITIES = frozenset({"day", "week", "month"})
 _TEXT_LIMIT = 500
+# Validation ceilings are deliberately looser than the prompt's targets: a
+# slightly verbose field should not trigger a whole repair turn.
+_METRIC_LIMIT = 300
+_METHOD_LIMIT = 240
+_QUESTION_LIMIT = 200
+_COMPARISON_LIMIT = 300
+_ASSUMPTIONS_MAX = 3
 _DIMENSION_LIMIT = 40
 _MAX_DIMENSIONS = 6
+# A plan is guidance, not an essay. Three broad checks are enough for any
+# question the investigator can carry out within its query budget, and they keep
+# the plan payload (and every prompt that repeats it) small.
+_PLAN_CHECKS_MAX = 3
+_PLANNER_MAX_TOKENS = 3_000
 
 _PLANNER_SYSTEM = """You are the planner of an AI data analyst.
 
@@ -65,6 +78,9 @@ Rules:
 - Write between 1 and {max_checks} checks, broad first. ids are c1, c2, ...
   A method is a description of the calculation, never SQL: you do not know the
   dialect or the exact column types, and the investigator writes the query.
+- Be brief: metric_definition under 200 characters, each method under 150
+  characters, and at most 3 assumptions. Keep the entire JSON under 1500
+  characters. Do not add fields beyond the example above.
 - If the schema cannot answer the question, set answerable to false, explain the
   missing data in blocking_gap, and leave checks empty. Never invent a table.
 - A plan tests hypotheses. It does not conclude causes.
@@ -79,7 +95,8 @@ def make_planner(client: LLMClient) -> AgentFn:
     """Bind planning to one model client. The returned function is the agent."""
 
     def planner(context: str, settings: Settings) -> AgentResult:
-        system = _PLANNER_SYSTEM.format(max_checks=settings.max_queries)
+        max_checks = min(settings.max_queries, _PLAN_CHECKS_MAX)
+        system = _PLANNER_SYSTEM.format(max_checks=max_checks)
         messages: tuple[Message, ...] = (Message(role="user", content=context),)
         tokens_in = 0
         tokens_out = 0
@@ -87,6 +104,7 @@ def make_planner(client: LLMClient) -> AgentFn:
         # The planner structurally requires JSON output per its system prompt.
         # Always use json_mode=True; the investigator has a fallback protocol.
         planner_json_mode = True
+        max_tokens = min(settings.llm_max_tokens, _PLANNER_MAX_TOKENS)
 
         for attempt in (1, 2):
             try:
@@ -95,7 +113,7 @@ def make_planner(client: LLMClient) -> AgentFn:
                         system=system,
                         messages=messages,
                         json_mode=planner_json_mode,
-                        max_tokens=settings.llm_max_tokens,
+                        max_tokens=max_tokens,
                     )
                 )
             except LLMError as exc:
@@ -111,7 +129,7 @@ def make_planner(client: LLMClient) -> AgentFn:
 
             try:
                 plan = parse_plan_payload(
-                    extract_json(response.text), max_checks=settings.max_queries
+                    extract_json(response.text), max_checks=max_checks
                 )
             except ReplyInvalid as exc:
                 if attempt == 2:
@@ -153,7 +171,10 @@ def parse_plan_payload(payload: Any, *, max_checks: int) -> InvestigationPlan:
 
     problems: list[str] = []
 
-    metric = _text(payload.get("metric_definition"), "metric_definition", problems)
+    metric = _text(
+        payload.get("metric_definition"), "metric_definition", problems,
+        limit=_METRIC_LIMIT,
+    )
     metric_type = _metric_type(payload.get("metric_type"), problems)
     timeframe = _timeframe(payload.get("timeframe"), problems)
 
@@ -180,6 +201,7 @@ def parse_plan_payload(payload: Any, *, max_checks: int) -> InvestigationPlan:
             problems.append("answerable is false, so checks must be empty")
 
     assumptions = _text_list(payload.get("assumptions"), "assumptions", problems)
+    assumptions = assumptions[:_ASSUMPTIONS_MAX]
 
     if problems:
         raise PlanPayloadInvalid(problems)
@@ -254,7 +276,10 @@ def _timeframe(value: Any, problems: list[str]) -> Timeframe:
     if dates.get("start") and dates.get("end") and dates["start"] > dates["end"]:
         problems.append("timeframe.start is after timeframe.end")
 
-    comparison = _text(value.get("comparison"), "timeframe.comparison", problems)
+    comparison = _text(
+        value.get("comparison"), "timeframe.comparison", problems,
+        limit=_COMPARISON_LIMIT,
+    )
     granularity = value.get("granularity", "day")
     if not isinstance(granularity, str) or granularity.strip().lower() not in _GRANULARITIES:
         problems.append(
@@ -290,15 +315,22 @@ def _checks(value: Any, max_checks: int, problems: list[str]) -> list[Check]:
             continue
 
         identifier = raw.get("id")
-        if not isinstance(identifier, str) or not _is_slug(identifier):
-            problems.append(f"{where}.id must match [a-z][a-z0-9_]*")
-            identifier = f"check_{index}"
-        elif identifier in seen:
+        if isinstance(identifier, str) and _is_slug(identifier):
+            pass
+        else:
+            # A check id is a label, not data: normalise it instead of rejecting
+            # the whole plan and paying for a repair turn.
+            identifier = _slugify(identifier) or f"check_{index}"
+        if identifier in seen:
             problems.append(f"{where}.id is duplicated: {identifier!r}")
         seen.add(identifier)
 
-        question = _text(raw.get("question"), f"{where}.question", problems)
-        method = _text(raw.get("method"), f"{where}.method", problems)
+        question = _text(
+            raw.get("question"), f"{where}.question", problems, limit=_QUESTION_LIMIT
+        )
+        method = _text(
+            raw.get("method"), f"{where}.method", problems, limit=_METHOD_LIMIT
+        )
         dimensions = _text_list(raw.get("dimensions"), f"{where}.dimensions", problems)
         if len(dimensions) > _MAX_DIMENSIONS:
             problems.append(f"{where}.dimensions has more than {_MAX_DIMENSIONS} entries")
@@ -317,14 +349,14 @@ def _checks(value: Any, max_checks: int, problems: list[str]) -> list[Check]:
     return checks
 
 
-def _text(value: Any, field: str, problems: list[str]) -> str:
+def _text(value: Any, field: str, problems: list[str], *, limit: int = _TEXT_LIMIT) -> str:
     if not isinstance(value, str) or not value.strip():
         problems.append(f"{field} must be a non-empty string")
         return ""
     text = value.strip()
-    if len(text) > _TEXT_LIMIT:
-        problems.append(f"{field} is longer than {_TEXT_LIMIT} characters")
-    return text[:_TEXT_LIMIT]
+    if len(text) > limit:
+        problems.append(f"{field} is longer than {limit} characters")
+    return text[:limit]
 
 
 def _text_list(value: Any, field: str, problems: list[str]) -> list[str]:

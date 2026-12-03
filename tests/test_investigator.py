@@ -13,6 +13,7 @@ import pytest
 
 from agents.investigator import (
     FindingsInvalid,
+    _INVESTIGATOR_MAX_TOKENS,
     _same_number_exact,
     _trim_conversation,
     make_investigator,
@@ -119,7 +120,7 @@ def test_the_first_request_carries_the_context_and_the_tools(
     assert request.messages == (Message(role="user", content=CONTEXT),)
     assert request.tools == toolset.specs
     assert request.json_mode is False
-    assert request.max_tokens == settings.llm_max_tokens
+    assert request.max_tokens == min(settings.llm_max_tokens, _INVESTIGATOR_MAX_TOKENS)
 
 
 def test_the_tool_result_is_sent_back_as_a_tool_message(
@@ -269,6 +270,62 @@ def test_the_query_budget_refuses_the_rest_and_still_reports(
     assert any("refused" in note for note in report.notes)
 
 
+def test_the_token_budget_forces_a_final_answer(
+    settings: Settings, database: Database, scripted_llm, monkeypatch
+) -> None:
+    """A model that keeps querying cannot spend without bound (Phase 2)."""
+    monkeypatch.setattr("agents.investigator._MAX_RUN_TOKENS", -1)
+    result, client, _toolset = run(
+        settings,
+        database,
+        scripted_llm,
+        tool_turn(execute_call()),
+        findings_payload(),
+    )
+
+    assert result.status == "ok"
+    assert client.requests[1].tools == ()
+    report = from_dict(InvestigationReport, result.data or {})
+    assert report.stop_reason == "token_budget"
+    assert any("token budget" in note for note in report.notes)
+
+
+def test_the_evidence_digest_keeps_query_ids_visible(
+    settings: Settings, database: Database, scripted_llm
+) -> None:
+    """Trimmed exchanges still leave the citable ids in the system prompt."""
+    _result, client, _toolset = run(
+        settings,
+        database,
+        scripted_llm,
+        tool_turn(execute_call()),
+        findings_payload(),
+    )
+
+    first = client.requests[0].system
+    second = client.requests[1].system
+    assert "EVIDENCE SO FAR" not in first  # no queries have run yet
+    assert "EVIDENCE SO FAR" in second
+    assert "q_001" in second
+
+
+def test_the_evidence_digest_lists_citable_values(
+    settings: Settings, database: Database, scripted_llm
+) -> None:
+    """The exact grounded numbers are shown before the findings are written."""
+    _result, client, _toolset = run(
+        settings,
+        database,
+        scripted_llm,
+        tool_turn(execute_call()),
+        findings_payload(),
+    )
+
+    second = client.requests[1].system
+    assert "CITABLE VALUES" in second
+    assert "2760" in second  # the COUNT(*) the scripted query returned
+
+
 def test_a_failed_query_is_recorded_but_cannot_be_cited(
     settings: Settings, database: Database, scripted_llm
 ) -> None:
@@ -353,6 +410,24 @@ def test_numbers_that_are_not_numbers_are_sent_back(
     )
     assert result.status == "ok"
     assert "must be a number" in client.requests[2].messages[-1].content
+
+
+def test_a_non_slug_number_key_is_normalised_not_rejected() -> None:
+    """A cosmetic label must not cost a repair turn."""
+    findings, _questions, _notes = parse_findings_payload(
+        payload(
+            findings=[
+                {
+                    "id": "f1",
+                    "claim": "Return rate held.",
+                    "evidence_query_ids": ["q_001"],
+                    "numbers": {"Return Rate (2025-10)": 0.0645},
+                }
+            ]
+        ),
+        evidence=("q_001",),
+    )
+    assert findings[0].numbers == {"return_rate_2025_10": 0.0645}
 
 
 def test_a_blank_reply_is_repaired_without_an_empty_turn(
@@ -524,9 +599,16 @@ def test_duplicate_finding_ids_are_rejected() -> None:
     assert any("duplicated" in problem for problem in problems_for(payload(findings=findings)))
 
 
-def test_finding_ids_must_be_slugs() -> None:
-    findings = [{"id": "F1", "claim": "a", "evidence_query_ids": ["q_001"]}]
-    assert any(".id must match" in problem for problem in problems_for(payload(findings=findings)))
+@pytest.mark.parametrize(
+    ("bad_id", "expected"),
+    [("F1", "f1"), ("1", "n_1"), ("finding one", "finding_one"), ("", "f1"), ("f-1", "f_1")],
+)
+def test_finding_ids_are_normalised_not_rejected(bad_id: str, expected: str) -> None:
+    findings = [{"id": bad_id, "claim": "a", "evidence_query_ids": ["q_001"]}]
+    parsed, _questions, _notes = parse_findings_payload(
+        payload(findings=findings), evidence=("q_001",)
+    )
+    assert parsed[0].id == expected
 
 
 def test_too_many_findings_are_rejected() -> None:

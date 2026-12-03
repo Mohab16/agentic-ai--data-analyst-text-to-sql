@@ -17,7 +17,7 @@ from datetime import UTC, datetime
 from hashlib import sha256
 
 from core.config import Settings
-from core.context import build_context
+from core.context import AGENT_CONTEXT_BUDGETS, build_context
 from core.trace import TraceSink
 from core.types import (
     AgentResult,
@@ -170,7 +170,11 @@ def execute(
                 artifacts=artifacts,
             )
 
-        context, truncated = build_context(step, artifacts, settings, settings.context_budget)
+        agent_budget = AGENT_CONTEXT_BUDGETS.get(step.agent, settings.context_budget)
+        # The global CONTEXT_BUDGET is a hard ceiling; the per-agent value is the
+        # tighter default. Either one can force truncation.
+        budget = min(agent_budget, settings.context_budget)
+        context, truncated = build_context(step, artifacts, settings, budget)
         state = replace(state, current_step=step.id)
 
         step_started = time.monotonic()

@@ -33,122 +33,90 @@ from core.types import (
     to_dict,
 )
 from core.utils import is_slug as _is_slug
+from core.utils import slugify as _slugify
 from llm.base import LLMClient, LLMError, LLMRequest, Message
 from tools.registry import Toolset
 
 _FINDINGS_MAX = 10
-_CLAIM_LIMIT = 400
+_CLAIM_LIMIT = 600
 _TEXT_LIMIT = 200
 _MAX_NUMBERS = 8
 _SQL_SHOWN = 160
 # Keep the conversation window bounded. Trimming happens in whole
 # assistant/tool exchanges so a tool result is never orphaned; the first user
-# message (the assembled question/plan/schema context) is always kept.
-_MAX_HISTORY = 12
-_MAX_CONVERSATION_CHARS = 15_000
+# message (the assembled question/plan/schema context) is always kept. A compact
+# evidence digest in the system prompt keeps every query id and number available
+# even after older exchanges are trimmed.
+_MAX_HISTORY = 8
+_MAX_CONVERSATION_CHARS = 9_000
+# One turn rarely needs more than this; the findings turn gets a little more.
+_INVESTIGATOR_MAX_TOKENS = 1_500
+_FINAL_MAX_TOKENS = 4_000
+# A rejected reply is echoed back for the repair, but only its head: the repair
+# turn should not re-send a 6k-character answer.
+_REPAIR_REPLY_CHARS = 2_000
+# Hard stop for one investigation, so a model that keeps querying cannot spend
+# without bound. Reaching it forces the findings turn.
+_MAX_RUN_TOKENS = 24_000
+_MAX_DIGEST_CHARS = 1_200
+_DIGEST_PREVIEW_CHARS = 120
+# The digest also lists the exact numbers each query produced, so findings copy
+# grounded values instead of inventing derived ones (a repair turn cost ~4k
+# tokens). The value list is bounded separately so truncation can never cut the
+# query-id lines the citations depend on.
+_MAX_VALUES_DIGEST_CHARS = 1_400
+_VALUES_PER_QUERY = 8
 
 _SYSTEM = """You are the investigator of an AI data analyst.
 
 You receive one business question, the plan for answering it, and a database schema
-digest. You answer by running SQL through execute_sql, one statement at a time, and
-reading the results. If you did not see a number in a result, you do not report it.
+digest. Answer by running SQL through execute_sql, one statement at a time, and
+reading the results. If you did not see a number in a result, do not report it.
 
-Evidence rules:
+Rules:
 - A change is not a cause. Say what moved, list candidate explanations only as
   hypotheses, and say which query would test each one.
-- The current month is partial. Compare like with like and never treat a partial
+- The current month is partial. Compare like with like; never treat a partial
   period as a full one.
 - A zero-row result is a finding: report it as such.
 - Results are capped at {max_rows} rows and cancelled after {timeout_ms} ms. When a
   result is truncated, aggregate in SQL instead of trusting the rows you saw.
-- When a query fails, read the message and use get_query_error_details if that is
-  not enough. Fix the statement; do not resend it unchanged.
-- Prefer the schema digest, and use inspect_schema only for detail you need.
-- Division: in SQLite, integer division truncates. Always write ratios/rates as
-  `CAST(numerator AS REAL) / CAST(denominator AS REAL)` or `1.0 * numerator / denominator`
-  so the result is a float. Never write `a / b` when both are integer columns/expressions.
-- Rate calculations (CRITICAL - this is the #1 source of wrong answers):
-  To compute ANY rate (return rate, refund rate, cancellation rate, etc.):
-  
-  1. ALWAYS start FROM the denominator table (the "all items" table)
-     - Return rate: FROM order_items (all sold items)
-     - Refund rate: FROM orders (all placed orders)
-  
-  2. ALWAYS LEFT JOIN the numerator table (the "subset" table)
-     - Return rate: LEFT JOIN returns ON returns.order_item_id = order_items.id
-     - Refund rate: LEFT JOIN refunds ON refunds.order_id = orders.id
-  
-  3. ALWAYS use COALESCE on the numerator aggregate: COALESCE(SUM(r.quantity), 0)
-  
-  4. ALWAYS GROUP BY the dimension from the DENOMINATOR table
-     - Return rate: GROUP BY p.category (from products via order_items)
-  
-  WRONG PATTERN (produces 100% or inflated rates - ONLY sees returned items):
-    SELECT p.category, SUM(r.quantity)/SUM(oi.quantity) AS rate
-    FROM returns r
-    JOIN order_items oi ON r.order_item_id = oi.id
-    JOIN products p ON oi.product_id = p.id
-    GROUP BY p.category
-    -- Result: Sports 100%, Electronics 84%, ... (WRONG!)
-  
-  RIGHT PATTERN (correct rate - sees ALL items including non-returned):
-    SELECT p.category,
-           CAST(COALESCE(SUM(r.quantity), 0) AS REAL) / CAST(SUM(oi.quantity) AS REAL) AS rate
-    FROM order_items oi
-    JOIN products p ON oi.product_id = p.id
-    LEFT JOIN returns r ON r.order_item_id = oi.id
-    GROUP BY p.category
-    -- Result: Fashion 6.4%, Sports 5.4%, ... (CORRECT!)
-  
-  NEVER start FROM returns, refunds, cancellations, etc. for rate calculations.
-  ALWAYS start FROM the "all items" table and LEFT JOIN the subset.
+- When a query fails, read the message and use get_query_error_details if needed.
+  Fix the statement; do not resend it unchanged.
+- Never re-run a statement you already ran, even with cosmetic changes: a repeat
+  is refused and adds no evidence. Each query must test something new.
+- Use the schema digest first; use inspect_schema only for detail you need.
+- Rates: start FROM the all-items table and LEFT JOIN the subset, with COALESCE
+  on the numerator. Write ratios as CAST(numerator AS REAL) /
+  CAST(denominator AS REAL); integer division truncates.
+- Every number in a finding's `numbers` must be an exact value from the rows of a
+  cited query, never row_count, query_id, or other metadata. Do not compute or
+  round a new number. The CITABLE VALUES block in your evidence digest lists the
+  exact numbers you may use; copy from it or omit the number.
+- Few broad queries beat many narrow ones. When several queries are independent,
+  issue them together in one turn. When the evidence is enough, stop calling
+  tools and reply with exactly one JSON object and nothing else.
 
-- Numbers in findings (CRITICAL):
-  Every number in a finding's `numbers` object MUST appear as an actual column value
-  in the ROWS of a cited query (the data cells), NOT in the query metadata.
-  
-  ALLOWED (appear in row data):
-  - Column values from SELECT results (e.g., order_count=48, revenue=1234.56)
-  - Aggregated values computed in SQL and returned as columns (e.g., total_revenue=50000)
-  
-  FORBIDDEN (metadata, NOT in row data):
-  - row_count (how many rows the query returned)
-  - query_id, duration_ms, truncated, columns
-  - Any value from the query result header/metadata section
-  - Any number derived from or inferred from metadata (e.g., percentages computed
-    from row_count, SUM of metadata-only fields, etc.)
-  
-  Example: A query returns 96 rows with column "order_count" having values 48, 49, 52...
-  VALID: {{"order_count": 48, "order_count": 49, ...}}  -- these appear in rows
-  INVALID: {{"row_count": 96}}  -- 96 is metadata, not a row value
-  INVALID: {{"total_rows": 96}}  -- total_rows is metadata even if computed
-
-Budget: at most {max_queries} queries and {max_tool_turns} turns. Few broad queries
-beat many narrow ones.
-
-When you have enough evidence, stop calling tools and reply with exactly one JSON
-object and nothing else:
+Budget: at most {max_queries} queries and {max_tool_turns} turns.
 
 {{
   "findings": [
     {{"id": "f1",
      "claim": "Revenue fell 11.8% in October 2026 versus September (81,422.47 to 71,811.05).",
      "evidence_query_ids": ["q_001", "q_002"],
-     "numbers": {{"october_revenue": 71811.05, "september_revenue": 81422.47, "change_pct": -11.8}}}}
+     "numbers": {{"october_revenue": 71811.05, "september_revenue": 81422.47}}}}
   ],
   "open_questions": ["what the evidence cannot answer, and what data would"],
   "notes": ["what a reader needs in order to read these numbers correctly"]
 }}
 
-Rules for that object: evidence_query_ids are the query_id values you saw in the
-results, and a claim without evidence is rejected; numbers are values you read, not
+Rules for that object: evidence_query_ids are the query_id values you saw,
+and a claim without evidence is rejected. numbers are values you read, not
 estimates; a claim is a sentence about the data, never a cause you did not test.
-
-Every number in a finding must appear EXACTLY as a value in the rows of a cited
-query. Do not compute, subtract, round, or derive any new number. If you need a
-comparison, describe the relationship in prose using the raw numbers from the
-queries. A finding whose numbers were not returned by a query is rejected and sent
-back once.
+Keep the reply small: at most five findings, and at most four numbers per finding.
+Number keys are short lowercase slugs (return_rate, not "Return Rate (2025-10)").
+The reply must be valid JSON; never repeat a number you did not read from a cited
+query's rows.
 
 If the plan says the question cannot be answered with this schema, run no queries:
 return "findings": [] and put the missing data in open_questions."""
@@ -158,6 +126,79 @@ The investigation budget is exhausted, so no further queries are accepted.
 Return your findings now as the single JSON object described in your instructions,
 citing only the query_id values you actually saw. If the evidence is not enough to
 answer the question, say so in open_questions instead of inventing numbers."""
+
+
+def _evidence_digest(toolset: Toolset) -> str:
+    """A compact index of every query so far.
+
+    Older tool exchanges are trimmed from the transcript to keep prompts small.
+    Without this digest the model would lose the query ids and numbers it is
+    required to cite. One line per query keeps that evidence visible at a
+    fraction of the cost of the full rows. A second block lists the exact
+    numeric values each query produced, so findings copy grounded numbers
+    instead of inventing derived ones.
+    """
+    records = toolset.records
+    if not records:
+        return ""
+    lines = ["EVIDENCE SO FAR (ids you may cite):"]
+    for record in records[:10]:
+        if record.status == "ok":
+            line = f"{record.id} ok {record.row_count} rows"
+            if record.columns:
+                line += " cols=" + ",".join(record.columns[:6])
+            preview = (record.preview or "").strip().splitlines()
+            if len(preview) >= 2:
+                line += " sample=" + preview[1][:_DIGEST_PREVIEW_CHARS]
+        else:
+            line = f"{record.id} error {record.error_kind or 'error'}"
+            if record.error_message:
+                line += ": " + record.error_message[:80]
+        lines.append(line)
+    ids_text = "\n".join(lines)
+    if len(ids_text) > _MAX_DIGEST_CHARS:
+        ids_text = ids_text[: _MAX_DIGEST_CHARS - 3] + "..."
+
+    values_text = _values_digest(toolset, records)
+    return f"{ids_text}\n\n{values_text}" if values_text else ids_text
+
+
+def _values_digest(toolset: Toolset, records: list[Any]) -> str:
+    """The exact numeric values each successful query produced.
+
+    Findings may only use numbers read from their cited query's rows. Listing
+    the distinct values here makes that set explicit at write time, which is far
+    cheaper than a repair turn after a derived number is rejected.
+    """
+    if not toolset.records:
+        return ""
+    by_query = toolset.numbers_by_query()
+    if not by_query:
+        return ""
+    ok_ids = [record.id for record in records if record.status == "ok"]
+    lines: list[str] = []
+    for query_id in ok_ids:
+        values = sorted({number for number in by_query.get(query_id, ())})
+        if not values:
+            continue
+        shown = ", ".join(f"{value:.10g}" for value in values[:_VALUES_PER_QUERY])
+        if len(values) > _VALUES_PER_QUERY:
+            shown += ", ..."
+        lines.append(f"{query_id}: {shown}")
+    if not lines:
+        return ""
+    text = (
+        "CITABLE VALUES (numbers you may put in findings, copied exactly):\n"
+        + "\n".join(lines)
+    )
+    if len(text) > _MAX_VALUES_DIGEST_CHARS:
+        text = text[: _MAX_VALUES_DIGEST_CHARS - 3] + "..."
+    return text
+
+
+def _system_with_digest(system: str, toolset: Toolset) -> str:
+    digest = _evidence_digest(toolset)
+    return f"{system}\n\n{digest}" if digest else system
 
 
 class FindingsInvalid(ReplyInvalid):
@@ -183,10 +224,10 @@ def make_investigator(client: LLMClient, toolset: Toolset) -> AgentFn:
             try:
                 response = client.complete(
                     LLMRequest(
-                        system=system,
+                        system=_system_with_digest(system, toolset),
                         messages=tuple(messages),
                         tools=toolset.specs,
-                        max_tokens=settings.llm_max_tokens,
+                        max_tokens=min(settings.llm_max_tokens, _INVESTIGATOR_MAX_TOKENS),
                     )
                 )
             except LLMError as exc:
@@ -254,6 +295,18 @@ def make_investigator(client: LLMClient, toolset: Toolset) -> AgentFn:
                     tool_names=tool_names,
                     tokens=(tokens_in, tokens_out),
                     stop_reason="query_budget",
+                )
+
+            if tokens_in + tokens_out >= _MAX_RUN_TOKENS:
+                return _ask_for_findings(
+                    messages,
+                    client=client,
+                    system=system,
+                    settings=settings,
+                    toolset=toolset,
+                    tool_names=tool_names,
+                    tokens=(tokens_in, tokens_out),
+                    stop_reason="token_budget",
                 )
 
         return _ask_for_findings(
@@ -347,14 +400,20 @@ def _ask_for_findings(
 ) -> AgentResult:
     """One last turn, without tools, so a cut-short run still reports."""
     tokens_in, tokens_out = tokens
+    # Trim first: the final turn should not carry a full transcript plus the ask.
+    messages = _trim_conversation(
+        messages,
+        max_messages=_MAX_HISTORY,
+        max_chars=_MAX_CONVERSATION_CHARS,
+    )
     messages.append(Message(role="user", content=_FINAL_ASK))
     try:
         response = client.complete(
             LLMRequest(
-                system=system,
+                system=_system_with_digest(system, toolset),
                 messages=tuple(messages),
                 json_mode=True,
-                max_tokens=settings.llm_max_tokens,
+                max_tokens=min(settings.llm_max_tokens, _FINAL_MAX_TOKENS),
             )
         )
     except LLMError as exc:
@@ -398,9 +457,18 @@ def _finalize(
     try:
         report = _build_report(reply, toolset, settings, stop_reason)
     except ReplyInvalid as exc:
-        repair = list(messages)
+        # Send only the newest exchanges plus the head of the rejected reply.
+        # Re-sending the whole transcript and a 6k-character answer made the
+        # repair turn the most expensive call in the run.
+        repair = _trim_conversation(
+            list(messages),
+            max_messages=_MAX_HISTORY,
+            max_chars=_MAX_CONVERSATION_CHARS,
+        )
         if reply.strip():
-            repair.append(Message(role="assistant", content=reply))
+            repair.append(
+                Message(role="assistant", content=reply[:_REPAIR_REPLY_CHARS])
+            )
         valid_ids = ", ".join(
             record.id for record in toolset.records if record.status == "ok"
         ) or "none"
@@ -417,10 +485,10 @@ def _finalize(
         try:
             response = client.complete(
                 LLMRequest(
-                    system=system,
+                    system=_system_with_digest(system, toolset),
                     messages=tuple(repair),
                     json_mode=True,
-                    max_tokens=settings.llm_max_tokens,
+                    max_tokens=min(settings.llm_max_tokens, _FINAL_MAX_TOKENS),
                 )
             )
         except LLMError as error:
@@ -474,16 +542,16 @@ def _build_report(
     )
 
 
-def _validate_numbers(
-    findings: tuple[Finding, ...], toolset: Toolset
-) -> None:
+def _validate_numbers(findings: tuple[Finding, ...], toolset: Toolset) -> None:
     """Every number in a finding must appear in the rows of a cited query.
 
     The evidence check in `parse_findings_payload` only confirms that a finding
     cites a query that ran. This checks the stronger claim: the number was read
     from that query's result, not invented. On failure it raises `FindingsInvalid`
-    so the investigator gets exactly one repair turn.
-    
+    so the investigator gets exactly one repair turn. This is a hard guarantee
+    (Phase 8 golden case 4), so `CITABLE VALUES` in the digest exists to make the
+    grounded numbers visible before the model writes them.
+
     Zero-row results are valid findings; if a cited query returned zero rows,
     the finding must have no numbers (which is valid for reporting absence).
     """
@@ -546,6 +614,10 @@ def _harness_notes(
         notes.append(
             f"the investigation stopped at the turn budget "
             f"({settings.max_tool_turns} turns)"
+        )
+    elif stop_reason == "token_budget":
+        notes.append(
+            f"the investigation stopped at the token budget ({_MAX_RUN_TOKENS} tokens)"
         )
     if toolset.refused:
         notes.append(
@@ -633,10 +705,13 @@ def _findings(
             continue
 
         identifier = raw.get("id")
-        if not isinstance(identifier, str) or not _is_slug(identifier):
-            problems.append(f"{where}.id must match [a-z][a-z0-9_]*")
-            identifier = f"f{index + 1}"
-        elif identifier in seen:
+        if isinstance(identifier, str) and _is_slug(identifier):
+            pass
+        else:
+            # A finding id is a label, not data: normalise it instead of
+            # rejecting the whole report and paying for a repair turn.
+            identifier = _slugify(identifier) or f"f{index + 1}"
+        if identifier in seen:
             problems.append(f"{where}.id is duplicated: {identifier!r}")
         seen.add(identifier)
 
@@ -692,16 +767,19 @@ def _numbers(value: Any, where: str, problems: list[str]) -> dict[str, float]:
 
     numbers: dict[str, float] = {}
     for key, raw in value.items():
-        if not isinstance(key, str) or not _is_slug(key):
-            problems.append(f"{where}.numbers keys must match [a-z][a-z0-9_]*")
-            continue
         if isinstance(raw, bool) or not isinstance(raw, (int, float)):
             problems.append(f"{where}.numbers[{key!r}] must be a number")
             continue
         if not math.isfinite(float(raw)):
             problems.append(f"{where}.numbers[{key!r}] must be finite")
             continue
-        numbers[key] = float(raw)
+        name = key if isinstance(key, str) and _is_slug(key) else _slugify(key)
+        if not name:
+            # An unusable label is cosmetic: drop the label, keep the run.
+            continue
+        while name in numbers:
+            name += "_x"
+        numbers[name] = float(raw)
     return numbers
 
 
