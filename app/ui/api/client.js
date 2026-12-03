@@ -97,14 +97,15 @@ export async function getTrace(taskId) {
  *   On success: data contains the AnswerResponse shape
  *   On error: error message string
  */
-export async function submitQuestion(question) {
+export async function submitQuestion(question, { runId, signal } = {}) {
   try {
     const res = await fetch('/answer', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ question }),
+      body: JSON.stringify(runId ? { question, run_id: runId } : { question }),
+      signal,
     });
 
     if (!res.ok) {
@@ -122,6 +123,9 @@ export async function submitQuestion(question) {
     const data = await res.json();
     return { success: true, data };
   } catch (err) {
+    if (err && err.name === 'AbortError') {
+      return { success: false, error: 'cancelled', cancelled: true };
+    }
     return { success: false, error: `Network error: ${err.message}` };
   }
 }
@@ -138,7 +142,10 @@ export async function submitQuestion(question) {
  * @param {{ onProgress?: (event: object) => void, onResult?: (data: any) => void, onError?: (message: string) => void }} handlers
  * @returns {Promise<{ success: boolean, data?: any, error?: string, streamed: boolean }>}
  */
-export async function answerStream(question, { onProgress, onResult, onError } = {}) {
+export async function answerStream(
+  question,
+  { onProgress, onResult, onError, runId, signal } = {}
+) {
   let res;
   try {
     res = await fetch(`${API_BASE}/answer/stream`, {
@@ -146,9 +153,13 @@ export async function answerStream(question, { onProgress, onResult, onError } =
       headers: {
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ question }),
+      body: JSON.stringify(runId ? { question, run_id: runId } : { question }),
+      signal,
     });
   } catch (err) {
+    if (err && err.name === 'AbortError') {
+      return { success: false, error: 'cancelled', streamed: true, cancelled: true };
+    }
     return { success: false, error: `Network error: ${err.message}`, streamed: false };
   }
 
@@ -192,6 +203,9 @@ export async function answerStream(question, { onProgress, onResult, onError } =
       }
     }
   } catch (err) {
+    if (err && err.name === 'AbortError') {
+      return { success: false, error: 'cancelled', streamed: true, cancelled: true };
+    }
     return { success: false, error: `Stream error: ${err.message}`, streamed: true };
   } finally {
     if (reader.releaseLock) reader.releaseLock();
@@ -200,6 +214,30 @@ export async function answerStream(question, { onProgress, onResult, onError } =
   if (failure) return { success: false, error: failure, streamed: true };
   if (result) return { success: true, data: result, streamed: true };
   return { success: false, error: 'Stream ended without a result.', streamed: true };
+}
+
+/**
+ * POST /runs/{run_id}/cancel
+ * Ask an in-flight run to stop at its next safe boundary.
+ *
+ * @param {string} runId
+ * @returns {Promise<{success: boolean, status?: string, error?: string}>}
+ */
+export async function cancelRun(runId) {
+  if (!runId) return { success: false, error: 'no run id' };
+  try {
+    const res = await fetch(
+      `${API_BASE}/runs/${encodeURIComponent(runId)}/cancel`,
+      { method: 'POST' },
+    );
+    if (!res.ok) {
+      return { success: false, error: `Cancel failed: ${res.status}` };
+    }
+    const data = await res.json();
+    return { success: true, status: data.status };
+  } catch (err) {
+    return { success: false, error: `Network error: ${err.message}` };
+  }
 }
 
 // ---------------------------------------------------------------------------

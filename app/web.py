@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
@@ -26,7 +28,9 @@ load_dotenv()
 import wire
 import app.trace_utils as trace_utils
 from core.config import Settings
-from core.types import ConfigError, PlanInvalid, to_dict
+from core.control import RunControl
+from core.trace import TraceStore
+from core.types import ConfigError, PlanInvalid, TraceEvent, new_task_id, to_dict
 
 app = FastAPI(
     title="AI Data Analyst",
@@ -65,6 +69,8 @@ class QuestionRequest(BaseModel):
     """A business question to investigate."""
 
     question: str = Field(..., min_length=1, max_length=2000)
+    # Optional client-chosen id, so an in-flight run can be cancelled.
+    run_id: str | None = Field(default=None, max_length=64)
 
 
 class PlanRequest(BaseModel):
@@ -97,6 +103,7 @@ class AnswerResponse(BaseModel):
     tokens_in: int
     tokens_out: int
     settings: dict[str, Any]
+    cached: bool = False
 
 
 class PlanResponse(BaseModel):
@@ -135,6 +142,57 @@ def _get_settings() -> Settings:
                 "problems": list(exc.problems),
             },
         ) from None
+
+
+# In-flight runs by client-chosen id: (control, task_id). Only touched from the
+# event loop: routes register and cancel, and the worker's completion removes it.
+_RUNS: dict[str, tuple[RunControl, str]] = {}
+
+
+def _register_run(
+    run_id: str | None, settings: Settings
+) -> tuple[RunControl, str] | None:
+    if not run_id:
+        return None
+    control = RunControl(deadline=time.monotonic() + settings.wall_clock_s)
+    task_id = new_task_id()
+    _RUNS[run_id] = (control, task_id)
+    return control, task_id
+
+
+def _unregister_run(run_id: str | None) -> None:
+    if run_id:
+        _RUNS.pop(run_id, None)
+
+
+def _record_cancel(task_id: str, settings: Settings) -> None:
+    """Append a cancellation marker so the trace shows the stop immediately.
+
+    A cooperative cancel cannot interrupt an in-flight model call, so the step's
+    own event lands only when that call returns. The marker closes that window:
+    opening the trace right after pressing Stop already shows why it stopped.
+    """
+    if not task_id:
+        return
+    try:
+        store = TraceStore.from_settings(settings)
+        for event in store.read(task_id):
+            if event.get("step_id") == "cancel":
+                return
+        store.emit(
+            TraceEvent(
+                task_id=task_id,
+                step_id="cancel",
+                agent="system",
+                model=settings.llm_model,
+                started_at=datetime.now(UTC).isoformat(timespec="seconds"),
+                duration_ms=0,
+                outcome="error",
+                error="cancelled: stopped by the user",
+            )
+        )
+    except Exception:  # noqa: BLE001 - a trace failure must not block a cancel
+        pass
 
 
 @app.get("/health", response_model=HealthResponse)
@@ -184,6 +242,7 @@ def _answer_payload(outcome: Any, question: str, settings: Settings) -> dict[str
         "tokens_in": _tokens("tokens_in"),
         "tokens_out": _tokens("tokens_out"),
         "settings": settings.public_config(),
+        "cached": bool(getattr(outcome, "cached", False)),
     }
 
 
@@ -195,15 +254,26 @@ async def answer_question(request: QuestionRequest) -> AnswerResponse:
     and writes a business answer. All evidence is cited.
     """
     settings = _get_settings()
+    entry = _register_run(request.run_id, settings)
+    control, task_id = entry if entry is not None else (None, None)
 
     try:
         # Run the blocking call in a thread (13.8): never block the event loop
-        outcome = await asyncio.to_thread(wire.answer_question, settings, request.question)
+        outcome = await asyncio.to_thread(
+            wire.answer_question,
+            settings,
+            request.question,
+            None,
+            control=control,
+            task_id=task_id,
+        )
     except Exception as exc:
         raise HTTPException(
             status_code=500,
             detail={"error": "execution_failed", "message": str(exc)},
         ) from exc
+    finally:
+        _unregister_run(request.run_id)
 
     state = outcome.state
     if state.status != "done":
@@ -236,6 +306,8 @@ async def answer_question_stream(request: QuestionRequest) -> StreamingResponse:
     settings = _get_settings()
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    entry = _register_run(request.run_id, settings)
+    control, task_id = entry if entry is not None else (None, None)
 
     def on_event(event: dict[str, Any]) -> None:
         # Called from the worker thread, so hop back onto the event loop.
@@ -244,11 +316,18 @@ async def answer_question_stream(request: QuestionRequest) -> StreamingResponse:
     async def produce() -> None:
         try:
             outcome = await asyncio.to_thread(
-                wire.answer_question, settings, request.question, on_event
+                wire.answer_question,
+                settings,
+                request.question,
+                on_event,
+                control=control,
+                task_id=task_id,
             )
         except Exception as exc:  # noqa: BLE001 - surfaced to the client
             await queue.put({"type": "error", "message": str(exc)})
             return
+        finally:
+            _unregister_run(request.run_id)
         if outcome.state.status != "done":
             await queue.put(
                 {"type": "error", "message": outcome.state.error or outcome.state.status}
@@ -269,7 +348,12 @@ async def answer_question_stream(request: QuestionRequest) -> StreamingResponse:
                     break
         finally:
             # Client disconnected or we finished: stop waiting on the producer.
+            # A disconnect also cancels the run so the worker stops at its next
+            # safe boundary instead of burning tokens for nobody.
             if not producer.done():
+                if control is not None:
+                    control.cancel()
+                    _record_cancel(task_id, settings)
                 producer.cancel()
 
     return StreamingResponse(
@@ -277,6 +361,23 @@ async def answer_question_stream(request: QuestionRequest) -> StreamingResponse:
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@app.post("/runs/{run_id}/cancel")
+async def cancel_run(run_id: str) -> dict[str, str]:
+    """Ask an in-flight run to stop at its next safe boundary.
+
+    Cancellation is cooperative: the worker checks the token before and after
+    each model call, so it stops without leaving a blocking thread orphaned. A
+    client disconnect cancels the same token automatically.
+    """
+    control_entry = _RUNS.get(run_id)
+    if control_entry is None:
+        return {"status": "not_running"}
+    control, task_id = control_entry
+    control.cancel()
+    _record_cancel(task_id, _get_settings())
+    return {"status": "cancelling"}
 
 
 @app.post("/plan", response_model=PlanResponse)

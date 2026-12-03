@@ -9,18 +9,22 @@ to construct, in one place.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 
 from agents.investigator import make_investigator
 from agents.planner import make_planner
 from agents.reporter import make_reporter
+from core.cache import AnswerCache, cache_key
 from core.config import Settings
+from core.control import RunControl
 from core.orchestrator import AgentFn, RunOutcome, build_plan, execute, select_steps
 from core.trace import TraceSink, TraceStore
 from core.types import AgentResult, ToolError, new_task_id, to_dict
 from db.base import Database, QueryResult
 from db.factory import build_database
 from llm.base import LLMClient
+from llm.gated import GatedClient
 from llm.openai_client import OpenAICompatibleClient
 from llm.structured_client import StructuredToolClient
 from tools.registry import build_toolset
@@ -70,7 +74,11 @@ def build_llm(settings: Settings) -> LLMClient:
     return OpenAICompatibleClient(settings)
 
 
-def build_agents(settings: Settings, database: Database) -> dict[str, AgentFn]:
+def build_agents(
+    settings: Settings,
+    database: Database,
+    control: RunControl | None = None,
+) -> dict[str, AgentFn]:
     """Every agent the workflow declares: planner, investigator, reporter.
 
     One client and one toolset per run: the toolset holds the query budget and the
@@ -80,8 +88,13 @@ def build_agents(settings: Settings, database: Database) -> dict[str, AgentFn]:
     loop, so the client is wrapped in `StructuredToolClient` when
     `llm_supports_tool_calling` is false. The planner and reporter never send
     tools, so the adapter is transparent for them.
+
+    When a `control` is given, the client is gated so a cancelled or timed-out
+    run stops at the next model call.
     """
     client: LLMClient = build_llm(settings)
+    if control is not None:
+        client = GatedClient(client, control)
     if not settings.llm_supports_tool_calling:
         client = StructuredToolClient(client)
     toolset = build_toolset(database, settings)
@@ -100,14 +113,27 @@ class _ForwardingSink:
     must never break a run, so its failures are swallowed.
     """
 
-    def __init__(self, store: TraceSink, on_event: Callable[[dict], None]) -> None:
+    def __init__(
+        self,
+        store: TraceSink,
+        on_event: Callable[[dict], None] | None = None,
+        recorded: list[dict] | None = None,
+    ) -> None:
         self._store = store
         self._on_event = on_event
+        self._recorded = recorded
 
     def emit(self, event) -> None:  # noqa: ANN001 - TraceEvent from core.types
         self._store.emit(event)
         try:
-            self._on_event(to_dict(event))
+            payload = to_dict(event)
+            # Progress frames stay small: the artifact is persisted on disk and
+            # the final result frame already carries the answer payload.
+            payload.pop("artifact", None)
+            if self._recorded is not None:
+                self._recorded.append(payload)
+            if self._on_event is not None:
+                self._on_event(payload)
         except Exception:  # noqa: BLE001 - a listener must never break the run
             pass
 
@@ -117,26 +143,64 @@ def _run(
     question: str,
     step_ids: tuple[str, ...],
     on_event: Callable[[dict], None] | None = None,
+    control: RunControl | None = None,
+    task_id: str | None = None,
 ) -> RunOutcome:
-    """Run the named steps of the fixed workflow, on one task and one trace."""
+    """Run the named steps of the fixed workflow, on one task and one trace.
+
+    A finished run is cached under a key that covers the question, the schema,
+    the model, and the data anchor. A hit replays the stored step events (so the
+    UI still sees progress) and never calls the model.
+
+    `control` lets a caller cancel the run or enforce a deadline mid-step. When
+    omitted (the CLI), one is created from `WALL_CLOCK_S`, so every run is
+    bounded even without a UI. `task_id` lets a transport know the id up front,
+    so it can record a cancellation before the first step finishes.
+    """
+    if control is None:
+        control = RunControl(deadline=time.monotonic() + settings.wall_clock_s)
+    run_id = task_id or new_task_id()
     database = open_database(settings)
     try:
         artifacts = {
             "question": AgentResult(status="ok", text=question),
             "schema": schema_artifact(database, settings),
         }
+
+        cache = AnswerCache.from_settings(settings) if settings.answer_cache else None
+        key: str | None = None
+        if cache is not None:
+            key = cache_key(settings, question, step_ids, artifacts["schema"].text)
+            hit = cache.load(key)
+            if hit is not None:
+                outcome = hit.to_outcome()
+                outcome.artifacts["question"] = artifacts["question"]
+                outcome.artifacts["schema"] = artifacts["schema"]
+                if on_event is not None:
+                    for event in hit.events:
+                        try:
+                            on_event({**event, "cached": True})
+                        except Exception:  # noqa: BLE001 - listener boundary
+                            break
+                return outcome
+
         plan = select_steps(
-            build_plan(new_task_id(), max_steps=settings.max_steps), step_ids
+            build_plan(run_id, max_steps=settings.max_steps), step_ids
         )
         store = TraceStore.from_settings(settings)
-        sink: TraceSink = store if on_event is None else _ForwardingSink(store, on_event)
-        return execute(
+        recorded: list[dict] = []
+        sink: TraceSink = _ForwardingSink(store, on_event, recorded)
+        outcome = execute(
             plan,
-            build_agents(settings, database),
+            build_agents(settings, database, control),
             settings,
             sink,
             artifacts,
+            control=control,
         )
+        if cache is not None and key is not None and outcome.state.status == "done":
+            cache.store(key, question, outcome, recorded)
+        return outcome
     finally:
         # A postgres connection is opened per run and must not outlive it.
         # The mock adapter has no close() unless it opts in, hence getattr.
@@ -164,13 +228,22 @@ def answer_question(
     settings: Settings,
     question: str,
     on_event: Callable[[dict], None] | None = None,
+    control: RunControl | None = None,
+    task_id: str | None = None,
 ) -> RunOutcome:
     """The whole workflow: plan, investigate, report.
 
     When ``on_event`` is given it receives one dict per completed step (the same
     fields the trace records), which is how the streaming endpoint reports real
-    progress.
+    progress. ``control`` lets the transport cancel the run or enforce a
+    deadline; the CLI omits it and gets one derived from `WALL_CLOCK_S`.
+    ``task_id`` lets the transport know the id before the run ends.
     """
     return _run(
-        settings, question, ("plan", "investigate", "answer"), on_event=on_event
+        settings,
+        question,
+        ("plan", "investigate", "answer"),
+        on_event=on_event,
+        control=control,
+        task_id=task_id,
     )

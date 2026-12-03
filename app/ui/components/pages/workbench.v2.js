@@ -481,6 +481,10 @@ function renderAnswerFromResponse(answerResponse, queryState) {
       `${tokensIn.toLocaleString()} input tokens · ${tokensOut.toLocaleString()} output tokens`
     );
   }
+  const runCached = $('#run-cached');
+  if (runCached) {
+    runCached.style.display = answerResponse.cached ? '' : 'none';
+  }
 
   // Update confidence badge
   const confBadge = $('#confidence-badge');

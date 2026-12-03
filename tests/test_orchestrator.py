@@ -71,6 +71,71 @@ def test_one_trace_event_per_step_in_order(settings: Settings) -> None:
     assert all(event.model == settings.llm_model for event in trace.events)
 
 
+def test_the_step_artifact_is_written_to_the_trace(settings: Settings) -> None:
+    trace = RecordingTrace()
+
+    def planner(_ctx: str, _settings: Settings) -> AgentResult:
+        return AgentResult(
+            status="ok", text="planned", data={"metric_definition": "revenue"}
+        )
+
+    execute(build_plan("tsk_1"), agents(planner=planner), settings, trace, roots())
+
+    assert trace.events[0].artifact == {"metric_definition": "revenue"}
+
+
+def test_a_huge_artifact_string_is_bounded(settings: Settings) -> None:
+    from core.orchestrator import _ARTIFACT_STRING_LIMIT, _bounded_artifact
+
+    artifact = _bounded_artifact(
+        {"sql": "x" * (_ARTIFACT_STRING_LIMIT + 500), "n": 1}
+    )
+    assert artifact is not None
+    assert len(artifact["sql"]) == _ARTIFACT_STRING_LIMIT
+    assert artifact["sql"].endswith("...")
+    assert artifact["n"] == 1
+
+
+def test_a_cancelled_control_stops_before_the_next_step(settings: Settings) -> None:
+    from core.control import RunControl
+
+    trace = RecordingTrace()
+    control = RunControl()
+
+    def planner(_ctx: str, _settings: Settings) -> AgentResult:
+        control.cancel()
+        return AgentResult(status="ok", text="planned")
+
+    outcome = execute(
+        build_plan("tsk_1"),
+        agents(planner=planner),
+        settings,
+        trace,
+        roots(),
+        control=control,
+    )
+
+    assert outcome.state.status == "error"
+    assert outcome.state.error.startswith("cancelled")
+    assert [event.step_id for event in trace.events] == ["plan"]
+
+
+def test_an_agent_that_raises_run_stopped_is_a_typed_error(
+    settings: Settings,
+) -> None:
+    from core.control import RunStopped
+
+    def planner(_ctx: str, _settings: Settings) -> AgentResult:
+        raise RunStopped("cancelled", "the run was cancelled")
+
+    outcome = execute(
+        build_plan("tsk_1"), agents(planner=planner), settings, RecordingTrace(), roots()
+    )
+
+    assert outcome.state.status == "error"
+    assert outcome.state.error == "cancelled: the run was cancelled"
+
+
 def test_agent_sees_its_declared_reads_only(settings: Settings) -> None:
     seen: list[str] = []
 

@@ -168,8 +168,10 @@ same artifact the investigator reads in the next step.
    plausible-looking plan that silently violates the contract is worse than none.
 5. **Failures are kinds, not strings.** `auth`, `rate_limit`, `timeout`,
    `connection`, `bad_request`, `not_found`, `server`, `empty_response` — each with
-   a `retryable` flag. The client owns retries (`LLM_MAX_RETRIES`, default 1) and
-   disables the SDK's, so attempts are countable and traceable.
+   a `retryable` flag. The client owns retries (`LLM_MAX_RETRIES`, default 3) and
+   disables the SDK's, so attempts are countable and traceable. Waits use
+   exponential backoff with equal jitter, honour `Retry-After` when the provider
+   sends it, and stop at `LLM_RETRY_MAX_S` (default 60) in total.
 
 What the planner is *not* allowed to decide: the workflow, the schema, the SQL, or
 whether the answer is supported. It proposes an investigation; later steps execute
@@ -221,6 +223,22 @@ the SQL itself lives in the artifact, because agents do not write traces by desi
 
 ---
 
+## Answer cache
+
+Identical questions against an unchanged database and model reuse a finished run.
+The key hashes the normalised question, the schema digest, the model, the
+selected steps, and a data anchor (the mock seed/months/reference date, or a hash
+of the DSN for Postgres). Entries live under `traces/cache/` and expire after
+`ANSWER_CACHE_TTL_S` (default 3600); set `ANSWER_CACHE=0` to disable the cache.
+Prompts are code, so bump `_CACHE_VERSION` in `core/cache.py` when they change.
+
+A hit replays the stored step events and returns the original artifacts without
+calling the model; the API marks the response `"cached": true` and the UI shows a
+**Cached** badge next to the run. Failed runs are never cached, and a Postgres
+answer is only as fresh as the TTL allows.
+
+---
+
 ## HTTP API and web UI
 
 A FastAPI server exposes the pipeline over HTTP (default `127.0.0.1:8000`,
@@ -229,10 +247,11 @@ Swagger UI at `/docs`):
 | Method | Path | Body | Returns |
 | --- | --- | --- | --- |
 | `GET` | `/health` | — | `{"status": "ok", "version": "0.1.0"}` |
-| `POST` | `/answer` | `{"question": "..."}` | plan + investigation + prose answer |
+| `POST` | `/answer` | `{"question": "...", "run_id": "..."}` | plan + investigation + prose answer |
 | `POST` | `/plan` | `{"question": "..."}` | validated `InvestigationPlan` only |
 | `POST` | `/investigate` | `{"question": "..."}` | `InvestigationReport` (queries + findings) |
-| `POST` | `/answer/stream` | `{"question": "..."}` | SSE: one `progress` event per finished step, then the answer |
+| `POST` | `/answer/stream` | `{"question": "...", "run_id": "..."}` | SSE: one `progress` event per finished step, then the answer |
+| `POST` | `/runs/{run_id}/cancel` | — | ask an in-flight run to stop at its next safe boundary |
 | `GET` | `/traces` | — | list of stored runs (newest first) |
 | `GET` | `/traces/{task_id}` | — | the step events for one run |
 | `GET` | `/ui/` | — | the web application |
@@ -246,6 +265,35 @@ python -m app.main --serve --host 127.0.0.1 --port 8000
 Blocking LLM calls run via `asyncio.to_thread`, so the event loop stays
 responsive. The UI talks to the same endpoints; the server sends `Cache-Control:
 no-cache` for UI assets so a changed module is always re-fetched.
+
+Cancellation is cooperative. A client may send a `run_id` with a question; the
+**Stop** button in the UI calls `/runs/{run_id}/cancel`, and a dropped SSE
+connection cancels the same token. The worker checks it before and after each
+model call, so it stops without leaving a blocking call orphaned. Independently,
+`WALL_CLOCK_S` (default 600) bounds every run — CLI included — between steps and
+around each model call, returning a `wall_clock:` error instead of running on.
+
+---
+
+## Live evaluation
+
+The golden tests use a scripted model; they prove the pipeline is consistent, not
+that a real model answers correctly. The live harness runs `evals/dataset.json`
+against the configured model:
+
+```powershell
+python -m app.main --eval                 # full dataset
+python -m app.main --eval --eval-limit 2  # the first two cases
+python -m app.main --eval --eval-repeat 2 # each case twice, to spot flakiness
+python -m app.main --eval --json > eval.json
+```
+
+Each case pins a mock fixture (seed, months, reference date) so the data does not
+move with the calendar, and the answer cache is disabled so every case is a real
+run. Checks are deterministic — expected numbers within a tolerance, required
+entities, findings, and answerability — never an LLM judge. The report gives pass
+rate, tokens, and latency, and the process exits `9` when a case fails, so it can
+gate CI.
 
 ---
 
@@ -282,6 +330,10 @@ python -m app.main --json "Why did our revenue drop this month?"
 
 # Plan + investigate, without the final answer prose.
 python -m app.main --investigate "Which region is underperforming?"
+
+# Live evaluation: real model, deterministic checks (exit 9 on failure).
+python -m app.main --eval
+python -m app.main --eval --eval-limit 2 --eval-repeat 2
 
 # Inspect the mock warehouse.
 python -m app.main --show-schema
@@ -379,8 +431,15 @@ methodology.
 One JSON object per line, one file per task, at `traces/<task_id>.jsonl`:
 
 ```json
-{"agent": "planner", "duration_ms": 4120, "error": null, "model": "...", "outcome": "ok", "step_id": "plan", "task_id": "tsk_...", "tokens_in": 0, "tokens_out": 0, "tool_calls": []}
+{"agent": "planner", "duration_ms": 4120, "error": null, "model": "...", "outcome": "ok", "step_id": "plan", "task_id": "tsk_...", "tokens_in": 0, "tokens_out": 0, "tool_calls": [], "artifact": {"metric_definition": "...", "checks": [...]}}
 ```
+
+Each line also carries the step's **artifact** — the plan, the investigation
+report (every query with its SQL, status, and error, plus the findings), or the
+final answer. Artifacts are size-bounded per string and redacted like the rest
+of the line, so a run can be audited and replayed after the fact without the
+live process. The UI's Traces view summarises the artifact per step and highlights
+any failed query with its error and SQL.
 
 Secrets (API key, DSN password) are redacted before writing. The Traces view in
 the UI reads these files; runtime traces are git-ignored.

@@ -27,12 +27,45 @@
  */
 let submissionInProgress = false;
 let currentView = 'workbench';
+// The in-flight run: its client id and the fetch controller that aborts the
+// SSE reader. Null when nothing is running.
+let activeRun = null;
+
+/** Show or hide the Stop button while a run is in flight. */
+function setStopVisible(visible) {
+  const stopBtn = $('#stop-btn');
+  if (stopBtn) stopBtn.style.display = visible ? '' : 'none';
+}
+
+/**
+ * Stop the current run.
+ *
+ * Two things happen: the server is asked to cancel the run (cooperative, so it
+ * stops at its next model call), and the SSE reader is aborted so the UI stops
+ * waiting immediately. `handleInvestigate` owns the cleanup and treats the
+ * abort as a normal "stopped" outcome, not a failure.
+ */
+async function handleStop() {
+  if (!activeRun) return;
+  const { runId, controller } = activeRun;
+  setStopVisible(false);
+  try {
+    await cancelRun(runId);
+  } catch (err) {
+    // Best effort: the local abort below still ends the wait.
+  }
+  try {
+    controller.abort();
+  } catch (err) {
+    // AbortController.abort is idempotent; nothing to recover.
+  }
+}
 
 /* eslint-disable no-unused-vars */
 import { subscribe, init as initViewState } from './hooks/use-view-state.js';
 import { subscribe as subscribeQuery, setQuestion } from './hooks/use-query-state.js';
 import { subscribe as subscribeProgress, setRunning, finish as finishProgress, reset as resetProgress, completeStep as completeProgressStep, failStep as failProgressStep, getState as getProgressState, STEP_INDEX } from './hooks/use-progress-state.js';
-import { submitQuestion, answerStream, incrementApiInFlight, decrementApiInFlight } from './api/client.js';
+import { submitQuestion, answerStream, cancelRun, incrementApiInFlight, decrementApiInFlight } from './api/client.js';
 import { initWorkbenchPage, switchView, resetWorkbench, switchWorkbenchTab, switchToTraces, renderAnswerFromResponse, showEmptyState, showAnswerBody } from './components/pages/workbench.v2.js';
 import { initTracesPage, loadTraceList as loadTracesPage, toggleStepCard, toggleRawJson, filterTraces, selectTrace, refreshTraceList } from './components/pages/traces.js';
 import { initNavigation } from './components/pages/navigation.js';
@@ -212,6 +245,9 @@ function initAppState() {
       }
     }
   });
+
+  const stopBtn = $('#stop-btn');
+  if (stopBtn) stopBtn.addEventListener('click', handleStop);
 }
 
 /**
@@ -265,6 +301,16 @@ async function handleInvestigate(event) {
   }
   incrementApiInFlight();
 
+  // A client-chosen id lets the Stop button cancel this exact run, and an
+  // AbortController ends the stream wait immediately.
+  const runId =
+    globalThis.crypto && typeof globalThis.crypto.randomUUID === 'function'
+      ? globalThis.crypto.randomUUID()
+      : `run_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+  const controller = new AbortController();
+  activeRun = { runId, controller };
+  setStopVisible(true);
+
   try {
     // Initialize progress via hook
     resetProgress();
@@ -272,11 +318,15 @@ async function handleInvestigate(event) {
 
     let finalData = null;
     let streamError = null;
+    let runTaskId = null;
 
     // Stream the run so the stepper advances when each step truly finishes.
     // Falls back to the blocking endpoint if streaming is unavailable.
     const stream = await answerStream(question, {
+      runId,
+      signal: controller.signal,
       onProgress: (event) => {
+        if (!runTaskId && event.task_id) runTaskId = event.task_id;
         const index = STEP_INDEX[event.step_id];
         if (index === undefined) return;
         completeProgressStep(index, {
@@ -296,7 +346,18 @@ async function handleInvestigate(event) {
       },
     });
 
-    if (stream.streamed) {
+    if (stream.cancelled) {
+      // The user pressed Stop: a clean idle state, not a red failure.
+      resetWorkbench();
+      resetProgress();
+      setRunning(false);
+      showToast(
+        runTaskId
+          ? `Investigation stopped. Trace: ${runTaskId}`
+          : 'Investigation stopped.',
+        { type: 'info', title: 'Stopped', timeout: 10000 },
+      );
+    } else if (stream.streamed) {
       if (stream.success && finalData) {
         // The answer step finished: mark every step done and fill the bar.
         finishProgress();
@@ -313,18 +374,37 @@ async function handleInvestigate(event) {
           );
         }
         const message = streamError || stream.error || '';
+        const timedOut = /wall_clock/i.test(message);
         resetWorkbench();
         failProgressStep(failedIndex, message);
-        showToast(message || 'An investigation failed. Please try again.', {
-          type: 'error',
-          title: 'Investigation failed',
-          timeout: 10000,
-        });
+        showToast(
+          timedOut
+            ? 'The run exceeded its wall-clock limit.'
+            : message || 'An investigation failed. Please try again.',
+          {
+            type: 'error',
+            title: timedOut ? 'Timed out' : 'Investigation failed',
+            timeout: 10000,
+          },
+        );
       }
     } else {
       // Streaming endpoint unavailable — use the blocking request instead.
-      const result = await submitQuestion(question);
-      if (result.success) {
+      const result = await submitQuestion(question, {
+        runId,
+        signal: controller.signal,
+      });
+      if (result.cancelled) {
+        resetWorkbench();
+        resetProgress();
+        setRunning(false);
+        showToast(
+          runTaskId
+            ? `Investigation stopped. Trace: ${runTaskId}`
+            : 'Investigation stopped.',
+          { type: 'info', title: 'Stopped', timeout: 10000 },
+        );
+      } else if (result.success) {
         finishProgress();
         renderAnswerFromResponse(result.data);
       } else {
@@ -345,6 +425,8 @@ async function handleInvestigate(event) {
     });
     resetProgress();
   } finally {
+    activeRun = null;
+    setStopVisible(false);
     decrementApiInFlight();
     submissionInProgress = false;
     if (resultsArea) {

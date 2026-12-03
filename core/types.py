@@ -138,6 +138,10 @@ class TraceEvent:
     tokens_in: int = 0
     tokens_out: int = 0
     error: str | None = None
+    # The step's structured output (plan, investigation report, final answer),
+    # bounded and JSON-ready. It is written to the trace so a run can be audited
+    # and replayed after the fact. Progress frames omit it to stay lean.
+    artifact: dict[str, Any] | None = None
 
 
 # --------------------------------------------------------------------------

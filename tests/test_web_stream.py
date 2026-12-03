@@ -88,6 +88,22 @@ def test_forwarding_sink_swallows_listener_errors():
     sink.emit(_event())  # no exception
 
 
+def test_forwarding_sink_keeps_progress_frames_lean():
+    written = []
+    forwarded = []
+
+    class Store:
+        def emit(self, event):
+            written.append(event)
+
+    sink = _ForwardingSink(Store(), forwarded.append)
+    sink.emit(_event(artifact={"big": "payload"}))
+
+    # The artifact is persisted, but must not bloat the progress stream.
+    assert written[0].artifact == {"big": "payload"}
+    assert "artifact" not in forwarded[0]
+
+
 # ---------------------------------------------------------------------------
 # POST /answer/stream
 # ---------------------------------------------------------------------------
@@ -100,7 +116,7 @@ def test_stream_emits_progress_then_result(monkeypatch):
         ("answer", "reporter"),
     ]
 
-    def fake_answer(settings, question, on_event=None):
+    def fake_answer(settings, question, on_event=None, control=None, task_id=None):
         for step_id, agent in steps:
             on_event(to_dict(_event(step_id=step_id, agent=agent)))
         return _outcome()
@@ -129,7 +145,7 @@ def test_stream_emits_progress_then_result(monkeypatch):
 
 
 def test_stream_reports_error_without_result(monkeypatch):
-    def fake_answer(settings, question, on_event=None):
+    def fake_answer(settings, question, on_event=None, control=None, task_id=None):
         return _outcome(task_id="tsk_x", status="error", error="boom")
 
     monkeypatch.setattr(wire, "answer_question", fake_answer)
@@ -143,7 +159,7 @@ def test_stream_reports_error_without_result(monkeypatch):
 
 
 def test_stream_reports_exception_as_error(monkeypatch):
-    def fake_answer(settings, question, on_event=None):
+    def fake_answer(settings, question, on_event=None, control=None, task_id=None):
         raise RuntimeError("upstream exploded")
 
     monkeypatch.setattr(wire, "answer_question", fake_answer)
@@ -154,3 +170,59 @@ def test_stream_reports_exception_as_error(monkeypatch):
         frames = _frames(res)
 
     assert frames == [{"type": "error", "message": "upstream exploded"}]
+
+
+def test_answer_payload_reports_a_cache_hit(monkeypatch):
+    settings = Settings.from_env({}, require_llm=False)
+    outcome = SimpleNamespace(
+        state=SimpleNamespace(task_id="tsk_1", status="done", error=None),
+        artifacts={},
+        cached=True,
+    )
+    payload = web._answer_payload(outcome, "q", settings)
+    assert payload["cached"] is True
+    assert payload["task_id"] == "tsk_1"
+
+
+# ---------------------------------------------------------------------------
+# Cancellation
+# ---------------------------------------------------------------------------
+
+
+def test_cancelling_an_unknown_run_is_harmless(monkeypatch):
+    client = _client(monkeypatch)
+    res = client.post("/runs/does-not-exist/cancel")
+    assert res.status_code == 200
+    assert res.json()["status"] == "not_running"
+
+
+def test_cancelling_a_registered_run_sets_the_token(monkeypatch):
+    from core.control import RunControl
+
+    control = RunControl()
+    monkeypatch.setattr(web, "_record_cancel", lambda *_args, **_kwargs: None)
+    web._RUNS["run-cancel-test"] = (control, "tsk_test")
+    try:
+        client = _client(monkeypatch)
+        res = client.post("/runs/run-cancel-test/cancel")
+        assert res.status_code == 200
+        assert res.json()["status"] == "cancelling"
+        assert control.is_set() is True
+    finally:
+        web._RUNS.pop("run-cancel-test", None)
+
+
+def test_a_cancel_marker_is_written_once(tmp_path):
+    from core.trace import TraceStore
+
+    settings = Settings.from_env(
+        {"TRACE_DIR": str(tmp_path / "traces"), "ANSWER_CACHE": "0"},
+        require_llm=False,
+    )
+    web._record_cancel("tsk_cancel", settings)
+    web._record_cancel("tsk_cancel", settings)
+
+    events = TraceStore(settings.trace_dir).read("tsk_cancel")
+    assert len(events) == 1
+    assert events[0]["step_id"] == "cancel"
+    assert events[0]["error"] == "cancelled: stopped by the user"

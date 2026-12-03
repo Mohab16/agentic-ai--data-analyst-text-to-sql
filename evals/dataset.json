@@ -1,0 +1,73 @@
+{
+  "fixture": {
+    "database_backend": "mock",
+    "mock_seed": 42,
+    "mock_months": 24,
+    "reference_date": "2026-12-02"
+  },
+  "cases": [
+    {
+      "id": "nov-orders",
+      "question": "How many orders were placed in November 2026, counting every order status?",
+      "expected_numbers": [
+        { "name": "november_orders", "value": 274 }
+      ],
+      "min_findings": 1,
+      "tags": ["count"]
+    },
+    {
+      "id": "oct-gross-revenue",
+      "question": "What was total gross revenue in October 2026, including every order status?",
+      "expected_numbers": [
+        { "name": "october_gross_revenue", "value": 100403.23, "tolerance": 1.0 }
+      ],
+      "min_findings": 1,
+      "tags": ["revenue"]
+    },
+    {
+      "id": "top-region-oct",
+      "question": "Which region had the most orders in October 2026, counting every order status?",
+      "expected_numbers": [
+        { "name": "south_orders", "value": 86, "tolerance": 0.5 }
+      ],
+      "expect_mentions": ["South"],
+      "min_findings": 1,
+      "tags": ["ranking"]
+    },
+    {
+      "id": "electronics-return-rate",
+      "question": "What is the return rate for Electronics, as returned units divided by sold units?",
+      "expected_numbers": [
+        { "name": "electronics_return_rate", "value": 0.06446, "tolerance": 0.001 }
+      ],
+      "expect_mentions": ["Electronics"],
+      "min_findings": 1,
+      "tags": ["returns"]
+    },
+    {
+      "id": "top-return-category",
+      "question": "Which product category has the highest return rate?",
+      "expect_mentions": ["Electronics"],
+      "min_findings": 1,
+      "tags": ["ranking", "returns"]
+    },
+    {
+      "id": "top-revenue-category-oct",
+      "question": "Which product category had the highest gross revenue in October 2026, including every order status?",
+      "expected_numbers": [
+        { "name": "electronics_revenue", "value": 40536.14, "tolerance": 1.0 }
+      ],
+      "expect_mentions": ["Electronics"],
+      "min_findings": 1,
+      "tags": ["ranking", "revenue"]
+    },
+    {
+      "id": "unanswerable-marketing",
+      "question": "What was our total marketing spend in Q3 2026?",
+      "answerable": false,
+      "min_findings": 0,
+      "expect_mentions": ["marketing"],
+      "tags": ["unanswerable"]
+    }
+  ]
+}

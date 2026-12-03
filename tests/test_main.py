@@ -241,7 +241,7 @@ def scripted_planner(monkeypatch: pytest.MonkeyPatch, scripted_llm, *replies: ob
     client = scripted_llm(list(replies))
     monkeypatch.setattr(
         "wire.build_agents",
-        lambda settings, database: {"planner": make_planner(client)},
+        lambda settings, database, control=None: {"planner": make_planner(client)},
     )
     return client
 
@@ -412,7 +412,7 @@ def scripted_run(
     """
     client = scripted_llm(list(replies) + list(reporter_replies))
 
-    def build(settings, database):
+    def build(settings, database, control=None):
         return {
             "planner": make_planner(client),
             "investigator": make_investigator(

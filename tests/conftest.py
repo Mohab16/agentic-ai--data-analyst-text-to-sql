@@ -38,6 +38,8 @@ def env() -> dict[str, str]:
         "MOCK_MONTHS": "12",
         "REFERENCE_DATE": "2026-12-02",
         "CONTEXT_BUDGET": "4000",
+        # Deterministic tests: never reuse a cached run across cases.
+        "ANSWER_CACHE": "0",
     }
 
 

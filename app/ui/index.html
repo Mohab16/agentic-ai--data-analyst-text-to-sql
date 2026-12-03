@@ -119,6 +119,9 @@
                             <span class="btn-text">Investigate</span>
                             <span class="btn-loader" aria-hidden="true"></span>
                         </button>
+                        <button id="stop-btn" class="btn btn-secondary wb-stop-btn" type="button" aria-label="Stop investigation" style="display:none;">
+                            <span class="btn-text">Stop</span>
+                        </button>
                     </div>
 
                     <div class="wb-composer-footer">
@@ -258,6 +261,7 @@
                                 <span id="run-model">—</span>
                                 <span class="wb-run-sep" aria-hidden="true">·</span>
                                 <span id="run-tokens" class="tabular">0 tokens</span>
+                                <span id="run-cached" class="wb-cached-tag" style="display:none;">Cached</span>
                             </div>
                             <button class="btn btn-secondary btn-sm" id="inspect-trace-btn" type="button" style="display:none;">
                                 <svg class="icon icon-sm" aria-hidden="true"><use href="#i-timeline"></use></svg>

@@ -321,6 +321,13 @@ function renderTraceDetails(steps) {
     if (stepStatus(s).isError) errors += 1;
   });
 
+  const cancelled = steps.some((step) => step.step_id === 'cancel');
+  const statusLabel = cancelled
+    ? 'Stopped'
+    : errors
+      ? `Completed · ${errors} error${errors === 1 ? '' : 's'}`
+      : 'Completed';
+
   const summary = `
     <div class="tr-summary">
       <div class="tr-stat">
@@ -341,13 +348,71 @@ function renderTraceDetails(steps) {
       </div>
       <div class="tr-stat">
         <span class="tr-stat-label">Status</span>
-        <span class="tr-status-pill ${errors ? 'error' : 'ok'}">${errors ? `Completed · ${errors} error${errors === 1 ? '' : 's'}` : 'Completed'}</span>
+        <span class="tr-status-pill ${cancelled || errors ? 'error' : 'ok'}">${escapeHtml(statusLabel)}</span>
       </div>
     </div>
   `;
 
   const cards = steps.map((step, idx) => renderStepCard(step, idx)).join('');
   container.innerHTML = `${summary}<ol class="tr-steps">${cards}</ol>`;
+}
+
+function renderArtifact(step) {
+  const artifact = step && step.artifact;
+  if (!artifact || typeof artifact !== 'object') return '';
+
+  const rows = [];
+  const push = (label, value) => {
+    if (value === undefined || value === null || value === '') return;
+    rows.push(
+      `<div class="step-detail-item"><dt class="step-detail-label">${escapeHtml(label)}</dt>` +
+        `<dd class="step-detail-value">${escapeHtml(String(value))}</dd></div>`
+    );
+  };
+
+  if (step.step_id === 'plan') {
+    push('Metric', artifact.metric_definition);
+    if (artifact.timeframe) {
+      push('Timeframe', `${artifact.timeframe.start || '?'} → ${artifact.timeframe.end || '?'}`);
+    }
+    push('Metric type', artifact.metric_type);
+    if (Array.isArray(artifact.checks)) push('Checks', artifact.checks.length);
+  } else if (step.step_id === 'investigate') {
+    push('Stop reason', artifact.stop_reason);
+    if (Array.isArray(artifact.findings)) push('Findings', artifact.findings.length);
+    if (Array.isArray(artifact.queries)) push('Queries', artifact.queries.length);
+  } else if (step.step_id === 'answer') {
+    push('Headline', artifact.headline);
+    push('Confidence', artifact.confidence);
+  }
+
+  const summary = rows.length
+    ? `<dl class="step-details-grid">${rows.join('')}</dl>`
+    : '';
+  const problems = renderQueryProblems(artifact);
+
+  if (!summary && !problems) return '';
+  return `<div class="step-artifact">
+      <div class="step-detail-label">Artifact</div>
+      ${summary}
+      ${problems}
+    </div>`;
+}
+
+function renderQueryProblems(artifact) {
+  if (!artifact || !Array.isArray(artifact.queries)) return '';
+  const failed = artifact.queries.filter((query) => query && query.status === 'error');
+  if (!failed.length) return '';
+
+  return failed
+    .map((query) => {
+      const reason = [query.error_kind, query.error_message].filter(Boolean).join(': ');
+      const sql = query.sql
+        ? `<pre class="step-raw-json visible">${escapeHtml(String(query.sql).slice(0, 400))}</pre>`
+        : '';
+      return `<div class="step-error-detail"><strong>${escapeHtml(String(query.id || 'query'))}</strong> ${escapeHtml(reason || 'failed')}${sql}</div>`;
+    })
+    .join('');
 }
 
 function renderStepCard(step, idx) {
@@ -365,6 +430,8 @@ function renderStepCard(step, idx) {
   const errorHtml = step.error
     ? `<div class="step-error-detail">${escapeHtml(step.error)}</div>`
     : '';
+
+  const artifactHtml = renderArtifact(step);
 
   const startedAt = step.started_at ? new Date(step.started_at).toLocaleString() : '—';
 
@@ -403,6 +470,7 @@ function renderStepCard(step, idx) {
         </dl>
         ${toolsHtml}
         ${errorHtml}
+        ${artifactHtml}
         <button class="step-raw-toggle" type="button" data-raw-id="${rawId}" aria-expanded="false">
           <svg class="icon icon-sm" aria-hidden="true"><use href="#i-code"></use></svg>
           <span>Raw JSON</span>

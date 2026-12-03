@@ -27,6 +27,7 @@ ENV_KEYS: tuple[str, ...] = (
     "LLM_TIMEOUT_S",
     "LLM_MAX_TOKENS",
     "LLM_MAX_RETRIES",
+    "LLM_RETRY_MAX_S",
     "LLM_JSON_MODE",
     "DATABASE_BACKEND",
     "DATABASE_URL",
@@ -44,6 +45,8 @@ ENV_KEYS: tuple[str, ...] = (
     "WALL_CLOCK_S",
     "TRACE_DIR",
     "TRACE_SAMPLE_ROWS",
+    "ANSWER_CACHE",
+    "ANSWER_CACHE_TTL_S",
 )
 
 
@@ -57,6 +60,9 @@ class Settings:
     llm_timeout_s: int
     llm_max_tokens: int
     llm_max_retries: int
+    # Total wall-clock budget for retrying one completion (0 means no bound
+    # beyond LLM_MAX_RETRIES attempts).
+    llm_retry_max_s: int
     llm_json_mode: bool
 
     # Database backend selection and mock data anchor
@@ -83,6 +89,10 @@ class Settings:
     trace_dir: Path
     # Rows of each result kept as evidence in the report (0 keeps none).
     trace_sample_rows: int
+
+    # Answer cache: reuse a finished run for an identical question + data state.
+    answer_cache: bool
+    answer_cache_ttl_s: int
 
     # Evidence limits per agent (C-05, X-02)
     evidence_limits: dict[str, int]
@@ -134,6 +144,9 @@ class Settings:
                 source, "LLM_MAX_TOKENS", 2000, problems, minimum=1
             ),
             llm_max_retries=_int(source, "LLM_MAX_RETRIES", 3, problems, minimum=0),
+            llm_retry_max_s=_int(
+                source, "LLM_RETRY_MAX_S", 60, problems, minimum=0
+            ),
             llm_json_mode=_flag(source, "LLM_JSON_MODE", True, problems),
             database_backend=backend,  # type: ignore[arg-type]
             database_url=database_url,
@@ -156,6 +169,10 @@ class Settings:
             trace_dir=Path(_text(source, "TRACE_DIR", "traces")),
             trace_sample_rows=_int(
                 source, "TRACE_SAMPLE_ROWS", 5, problems, minimum=0
+            ),
+            answer_cache=_flag(source, "ANSWER_CACHE", True, problems),
+            answer_cache_ttl_s=_int(
+                source, "ANSWER_CACHE_TTL_S", 3600, problems, minimum=0
             ),
             evidence_limits={
                 "plan": _int(source, "EVIDENCE_LIMIT_PLAN", 0, problems, minimum=0),
@@ -182,6 +199,7 @@ class Settings:
             "llm_timeout_s": self.llm_timeout_s,
             "llm_max_tokens": self.llm_max_tokens,
             "llm_max_retries": self.llm_max_retries,
+            "llm_retry_max_s": self.llm_retry_max_s,
             "llm_json_mode": self.llm_json_mode,
             "database_backend": self.database_backend,
             "database_url": _mask_dsn(self.database_url),
@@ -199,6 +217,8 @@ class Settings:
             "wall_clock_s": self.wall_clock_s,
             "trace_dir": str(self.trace_dir),
             "trace_sample_rows": self.trace_sample_rows,
+            "answer_cache": self.answer_cache,
+            "answer_cache_ttl_s": self.answer_cache_ttl_s,
             "evidence_limits": self.evidence_limits,
         }
 

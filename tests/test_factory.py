@@ -23,7 +23,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 # Which top-level package each package is allowed to import from.
 ALLOWED_IMPORTS: dict[str, set[str]] = {
-    "app": {"app", "core", "wire"},
+    "app": {"app", "core", "wire", "evals"},
     "core": {"core"},
     "db": {"db", "core"},
     "tools": {"tools", "db", "core", "llm"},
@@ -31,7 +31,7 @@ ALLOWED_IMPORTS: dict[str, set[str]] = {
     "llm": {"llm", "core"},
     "evals": {"evals", "core", "wire", "db", "tools", "agents", "llm"},
     "wire": {"wire", "core", "db", "tools", "agents", "llm"},
-    "tests": {"tests", "app", "core", "db", "tools", "agents", "llm", "wire"},
+    "tests": {"tests", "app", "core", "db", "tools", "agents", "llm", "wire", "evals"},
 }
 
 
@@ -102,7 +102,7 @@ def test_wire_run_closes_the_database_even_on_failure(
         "schema_artifact",
         lambda db, settings: AgentResult(status="ok", text="schema"),
     )
-    monkeypatch.setattr(wire, "build_agents", lambda settings, db: {})
+    monkeypatch.setattr(wire, "build_agents", lambda settings, db, control=None: {})
     monkeypatch.setattr(wire, "execute", lambda *args, **kwargs: outcome)
 
     assert wire._run(settings, "q", ("plan",)) is outcome

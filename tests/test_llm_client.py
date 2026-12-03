@@ -8,6 +8,7 @@ here mocks `openai`; only the socket is replaced.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 
 import httpx
 import openai
@@ -87,6 +88,7 @@ def build(
     transport: Transport,
     *,
     sleeps: list[float] | None = None,
+    rng: Callable[[], float] | None = None,
 ) -> OpenAICompatibleClient:
     http = httpx.Client(transport=httpx.MockTransport(transport))
     sdk = openai.OpenAI(
@@ -96,7 +98,10 @@ def build(
         http_client=http,
     )
     return OpenAICompatibleClient(
-        settings, client=sdk, sleep=(sleeps.append if sleeps is not None else lambda _: None)
+        settings,
+        client=sdk,
+        sleep=(sleeps.append if sleeps is not None else lambda _: None),
+        rng=rng or (lambda: 0.5),
     )
 
 
@@ -332,12 +337,95 @@ def test_rate_limit_is_retried_then_succeeds() -> None:
             completion("finally"),
         ]
     )
-    response = ask(build(make_settings(), transport, sleeps=sleeps))
+    response = ask(build(make_settings(), transport, sleeps=sleeps, rng=lambda: 1.0))
 
     assert response.text == "finally"
     assert response.attempts == 2
     assert transport.count == 2
     assert sleeps == [0.5]
+
+
+def test_backoff_grows_exponentially_with_equal_jitter() -> None:
+    transport = Transport(
+        [
+            httpx.Response(429, json={"error": {"message": "slow"}}),
+            httpx.Response(429, json={"error": {"message": "slow"}}),
+            httpx.Response(429, json={"error": {"message": "slow"}}),
+            completion("ok"),
+        ]
+    )
+    sleeps: list[float] = []
+    response = ask(
+        build(make_settings(LLM_MAX_RETRIES="3"), transport, sleeps=sleeps, rng=lambda: 0.0)
+    )
+
+    assert response.text == "ok"
+    # rng=0 -> the floor of equal jitter: half of 0.5, 1.0, 2.0
+    assert sleeps == [0.25, 0.5, 1.0]
+
+
+def test_the_retry_after_header_is_honoured() -> None:
+    transport = Transport(
+        [
+            httpx.Response(
+                429,
+                headers={"Retry-After": "3"},
+                json={"error": {"message": "slow"}},
+            ),
+            completion("ok"),
+        ]
+    )
+    sleeps: list[float] = []
+    response = ask(build(make_settings(), transport, sleeps=sleeps))
+
+    assert response.text == "ok"
+    assert sleeps == [3.0]
+
+
+def test_retry_after_is_capped() -> None:
+    transport = Transport(
+        [
+            httpx.Response(
+                429,
+                headers={"Retry-After": "9999"},
+                json={"error": {"message": "slow"}},
+            ),
+            completion("ok"),
+        ]
+    )
+    sleeps: list[float] = []
+    ask(build(make_settings(), transport, sleeps=sleeps))
+
+    assert sleeps == [20.0]
+
+
+def test_the_total_retry_budget_stops_early() -> None:
+    transport = Transport(
+        [
+            httpx.Response(
+                429,
+                headers={"Retry-After": "25"},
+                json={"error": {"message": "slow"}},
+            ),
+            completion("never returned"),
+        ]
+    )
+    sleeps: list[float] = []
+    with pytest.raises(LLMError) as caught:
+        ask(build(make_settings(LLM_RETRY_MAX_S="10"), transport, sleeps=sleeps))
+
+    assert caught.value.kind == "rate_limit"
+    assert caught.value.attempts == 1
+    assert sleeps == []
+    assert transport.count == 1
+
+
+def test_a_request_timeout_status_is_retryable() -> None:
+    transport = Transport([httpx.Response(408, json={"error": {"message": "timeout"}})])
+    with pytest.raises(LLMError) as caught:
+        ask(build(make_settings(LLM_MAX_RETRIES="0"), transport))
+    assert caught.value.kind == "timeout"
+    assert caught.value.retryable is True
 
 
 def test_retries_are_bounded_and_the_last_error_wins() -> None:

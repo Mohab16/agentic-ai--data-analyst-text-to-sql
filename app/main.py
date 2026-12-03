@@ -49,6 +49,7 @@ EXIT_NOT_IMPLEMENTED = 5
 EXIT_SQL_REJECTED = 6
 EXIT_SQL_FAILED = 7
 EXIT_RUN_FAILED = 8
+EXIT_EVAL_FAILED = 9
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -76,6 +77,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--investigate",
         action="store_true",
         help="run the plan and the investigation, and print the evidence without an answer",
+    )
+    mode.add_argument(
+        "--eval",
+        nargs="?",
+        const="evals/dataset.json",
+        metavar="PATH",
+        help=(
+            "run the live evaluation harness over a dataset "
+            "(default: evals/dataset.json)"
+        ),
     )
     parser.add_argument(
         "--json",
@@ -123,6 +134,20 @@ def build_parser() -> argparse.ArgumentParser:
         default=8000,
         help="port for --serve (default: 8000)",
     )
+    parser.add_argument(
+        "--eval-repeat",
+        type=int,
+        default=1,
+        metavar="N",
+        help="run each eval case N times to measure flakiness (default: 1)",
+    )
+    parser.add_argument(
+        "--eval-limit",
+        type=int,
+        default=None,
+        metavar="N",
+        help="run only the first N eval cases",
+    )
     return parser
 
 
@@ -153,6 +178,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"  - {problem}", file=sys.stderr)
         print("see .env.example for the full list of variables", file=sys.stderr)
         return EXIT_CONFIG
+
+    if args.eval is not None:
+        return _run_eval(
+            settings,
+            args.eval or "evals/dataset.json",
+            as_json=args.json,
+            repeat=max(1, args.eval_repeat),
+            limit=args.eval_limit,
+        )
 
     if args.show_schema or args.inspect_table:
         return _inspect(settings, show_all=args.show_schema, table=args.inspect_table)
@@ -362,6 +396,70 @@ def _run_investigation(settings: Settings, question: str, *, as_json: bool) -> i
             )
         )
     return EXIT_OK
+
+
+def _run_eval(
+    settings: Settings,
+    dataset_path: str,
+    *,
+    as_json: bool,
+    repeat: int,
+    limit: int | None,
+) -> int:
+    """Run the live evaluation harness: real model, deterministic checks."""
+    # Model answers can contain characters the Windows console code page cannot
+    # encode; replace them instead of crashing the report.
+    try:
+        sys.stdout.reconfigure(errors="replace")
+    except (AttributeError, OSError):  # pragma: no cover - non-standard stream
+        pass
+
+    from evals.harness import (
+        format_result,
+        load_dataset,
+        render_json,
+        render_summary,
+        run_suite,
+    )
+
+    try:
+        fixture, cases = load_dataset(dataset_path)
+    except (OSError, ValueError) as exc:
+        print(f"error: could not load eval dataset: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+
+    if limit is not None and limit > 0:
+        cases = cases[:limit]
+
+    if not as_json:
+        print(
+            f"Evaluating {len(cases)} case(s) x {repeat} against "
+            f"{settings.llm_model or '-'} (cache off)...",
+            flush=True,
+        )
+
+    def on_result(result: Any) -> None:
+        if not as_json:
+            print(format_result(result), flush=True)
+
+    try:
+        suite = run_suite(
+            settings,
+            cases,
+            fixture=fixture,
+            repeat=repeat,
+            on_result=on_result,
+        )
+    except BackendUnavailable as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_NOT_IMPLEMENTED
+
+    if as_json:
+        print(render_json(suite))
+    else:
+        print()
+        print(render_summary(suite))
+    return EXIT_OK if suite.passed == suite.total else EXIT_EVAL_FAILED
 
 
 def _queries_of(investigation: AgentResult | None) -> list[dict[str, Any]]:

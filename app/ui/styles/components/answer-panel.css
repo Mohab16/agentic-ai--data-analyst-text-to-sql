@@ -451,6 +451,18 @@
   color: var(--text-2);
 }
 
+.wb-cached-tag {
+  display: inline-block;
+  padding: 0.1rem 0.45rem;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  color: var(--accent-emerald);
+  font-size: 0.7rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+
 @media (max-width: 720px) {
   .wb-answer-header {
     padding: 14px 16px;
