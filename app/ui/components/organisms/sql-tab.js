@@ -9,7 +9,11 @@
  */
 
 import { $, setText, escapeHtml } from '../../utils/dom.js';
-import { buildEvidenceChart, parsePreviewTable } from '../../utils/charts.js';
+import { buildChart, parsePreviewTable, pickChartType } from '../../utils/charts.js';
+import { downloadText, safeFilename, svgToPng, toCsv } from '../../utils/export.js';
+
+// The queries currently rendered, so a delegated control can find its data.
+let currentQueries = [];
 
 function emptyStateHtml() {
   return `
@@ -33,6 +37,7 @@ function renderResultTable(columns, preview) {
       <div class="wb-sql-result-label">
         Sample rows
         <span class="wb-sql-result-count">${rows.length}</span>
+        <button type="button" class="wb-mini-btn" data-export-csv title="Download these rows as CSV">CSV</button>
       </div>
       <div class="wb-sql-table-wrap">
         <table class="wb-sql-table">
@@ -53,12 +58,20 @@ function renderQueryCard(query) {
   const columns = Array.isArray(query.columns) ? query.columns : [];
   const hasPreview = typeof query.preview === 'string' && query.preview.trim() !== '';
 
-  const chart = !isError && hasPreview ? buildEvidenceChart(columns, query.preview) : null;
+  const chartType = !isError && hasPreview ? pickChartType(columns, query.preview) : null;
+  const chart = chartType ? buildChart(columns, query.preview, chartType) : null;
   const chartHtml = chart
     ? `
-      <figure class="wb-sql-chart">
-        <figcaption class="wb-chart-caption">${escapeHtml(chart.caption)}</figcaption>
-        ${chart.svg}
+      <figure class="wb-sql-chart" data-chart>
+        <div class="wb-chart-toolbar">
+          <figcaption class="wb-chart-caption">${escapeHtml(chart.caption)}</figcaption>
+          <div class="wb-chart-actions" role="group" aria-label="Chart controls">
+            <button type="button" class="wb-mini-btn wb-chart-type${chartType === 'bar' ? ' is-active' : ''}" data-chart-type="bar" aria-pressed="${chartType === 'bar'}">Bar</button>
+            <button type="button" class="wb-mini-btn wb-chart-type${chartType === 'line' ? ' is-active' : ''}" data-chart-type="line" aria-pressed="${chartType === 'line'}">Line</button>
+            <button type="button" class="wb-mini-btn" data-export-png title="Download this chart as a PNG">PNG</button>
+          </div>
+        </div>
+        <div class="wb-chart-svg" data-chart-svg>${chart.svg}</div>
       </figure>`
     : '';
   const tableHtml = !isError && hasPreview ? renderResultTable(columns, query.preview) : '';
@@ -98,6 +111,7 @@ function renderSqlTab(investigationData, onScrollToSql) {
   const list = $('#sql-list');
   const count = $('#sql-count');
   const queries = investigationData && investigationData.queries ? investigationData.queries : [];
+  currentQueries = queries;
 
   if (!queries.length) {
     if (count) setText(count, '0 queries');
@@ -114,11 +128,82 @@ function renderSqlTab(investigationData, onScrollToSql) {
   return html;
 }
 
+function findQuery(queryId) {
+  return currentQueries.find((query) => query.id === queryId) || null;
+}
+
+/** Re-render a card's chart as bar or line, and move the pressed state. */
+function applyChartType(card, query, type) {
+  const chart = buildChart(query.columns || [], query.preview || '', type);
+  if (!chart) return;
+  const holder = card.querySelector('[data-chart-svg]');
+  if (holder) holder.innerHTML = chart.svg;
+  const caption = card.querySelector('.wb-chart-caption');
+  if (caption) caption.textContent = chart.caption;
+  card.querySelectorAll('[data-chart-type]').forEach((button) => {
+    const active = button.dataset.chartType === type;
+    button.classList.toggle('is-active', active);
+    button.setAttribute('aria-pressed', String(active));
+  });
+}
+
+/** Download one query's sample rows as CSV. */
+function exportQueryCsv(query) {
+  const parsed = parsePreviewTable(query.columns || [], query.preview || '');
+  if (!parsed) return false;
+  downloadText(
+    toCsv(parsed.header, parsed.rows),
+    `${safeFilename(query.id)}.csv`,
+    'text/csv;charset=utf-8'
+  );
+  return true;
+}
+
+/** Download one card's chart as a PNG. */
+function exportChartPng(card, query) {
+  const svg = card.querySelector('[data-chart-svg] svg');
+  if (!svg) return false;
+  return svgToPng(svg, `${safeFilename(query.id)}-chart.png`);
+}
+
+function onSqlListClick(event) {
+  const card = event.target.closest('.wb-sql-card');
+  if (!card) return;
+  const query = findQuery(card.dataset.queryId);
+  if (!query) return;
+
+  const typeButton = event.target.closest('[data-chart-type]');
+  if (typeButton) {
+    event.preventDefault();
+    event.stopPropagation();
+    applyChartType(card, query, typeButton.dataset.chartType);
+    return;
+  }
+  if (event.target.closest('[data-export-csv]')) {
+    event.preventDefault();
+    event.stopPropagation();
+    exportQueryCsv(query);
+    return;
+  }
+  if (event.target.closest('[data-export-png]')) {
+    event.preventDefault();
+    event.stopPropagation();
+    exportChartPng(card, query);
+  }
+}
+
 /**
  * Initialize the SQL tab.
+ *
+ * The controls live inside each card, so one delegated listener covers every
+ * card and survives a re-render of the list.
  */
 function initSqlTab() {
-  // Interactivity is delegated through the inline handlers on each card header.
+  const list = $('#sql-list');
+  if (list && !list.dataset.exportWired) {
+    list.dataset.exportWired = '1';
+    list.addEventListener('click', onSqlListClick);
+  }
 }
 
 function findSqlCard(queryId) {

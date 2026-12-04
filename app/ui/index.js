@@ -63,14 +63,14 @@ async function handleStop() {
 
 /* eslint-disable no-unused-vars */
 import { subscribe, init as initViewState } from './hooks/use-view-state.js';
-import { subscribe as subscribeQuery, setQuestion } from './hooks/use-query-state.js';
-import { subscribe as subscribeProgress, setRunning, finish as finishProgress, reset as resetProgress, completeStep as completeProgressStep, failStep as failProgressStep, getState as getProgressState, STEP_INDEX } from './hooks/use-progress-state.js';
+import { subscribe as subscribeQuery, setQuestion, getState as getQueryState, setConversation, appendTurn, resetConversation } from './hooks/use-query-state.js';
+import { subscribe as subscribeProgress, setRunning, pause as pauseProgress, finish as finishProgress, reset as resetProgress, completeStep as completeProgressStep, failStep as failProgressStep, getState as getProgressState, STEP_INDEX } from './hooks/use-progress-state.js';
 import { submitQuestion, answerStream, cancelRun, incrementApiInFlight, decrementApiInFlight } from './api/client.js';
-import { initWorkbenchPage, switchView, resetWorkbench, switchWorkbenchTab, switchToTraces, renderAnswerFromResponse, showEmptyState, showAnswerBody } from './components/pages/workbench.v2.js';
+import { initWorkbenchPage, switchView, resetWorkbench, switchWorkbenchTab, switchToTraces, renderAnswerFromResponse, renderClarification, showEmptyState, showAnswerBody } from './components/pages/workbench.v2.js';
 import { initTracesPage, loadTraceList as loadTracesPage, toggleStepCard, toggleRawJson, filterTraces, selectTrace, refreshTraceList } from './components/pages/traces.js';
 import { initNavigation } from './components/pages/navigation.js';
 import { initTheme, toggleTheme, subscribeTheme } from './hooks/use-theme.js';
-import { $ } from './utils/dom.js';
+import { $, escapeHtml } from './utils/dom.js';
 import { showToast } from './utils/toast.js';
 
 // Expose functions required by modular HTML onclick handlers (evidence links, etc.)
@@ -134,6 +134,48 @@ function stepMetaText(status, meta) {
 }
 
 /**
+ * Render the visible conversation thread under the composer.
+ *
+ * It appears once the first turn is answered, so the reader can see the context
+ * a follow-up will be answered against and can start a new conversation.
+ */
+function renderThread(state) {
+  const bar = $('#conversation-thread');
+  const list = $('#conversation-thread-list');
+  if (!bar || !list) return;
+  const turns = (state && state.turns) || [];
+  if (!turns.length) {
+    bar.style.display = 'none';
+    list.innerHTML = '';
+    return;
+  }
+  bar.style.display = '';
+  list.innerHTML = turns
+    .map((turn, index) => {
+      const current = index === turns.length - 1 ? ' is-current' : '';
+      return (
+        `<li class="wb-thread-item${current}">` +
+        `<span class="wb-thread-num">${index + 1}</span>` +
+        `<span class="wb-thread-q">${escapeHtml(turn.question || '')}</span>` +
+        `</li>`
+      );
+    })
+    .join('');
+  const input = $('#question-input');
+  if (input) input.placeholder = 'Ask a follow-up, e.g. "and in October?"';
+}
+
+/** Remember an answered turn and the thread it belongs to. */
+function recordTurn(question, data) {
+  if (data && data.conversation_id) setConversation(data.conversation_id);
+  appendTurn({
+    question,
+    taskId: (data && data.task_id) || '',
+    conversationId: (data && data.conversation_id) || '',
+  });
+}
+
+/**
  * Initialize state hooks.
  * Only called once on page load.
  */
@@ -167,6 +209,7 @@ function initAppState() {
         showEmptyState(emptyState, answerBody);
       }
     }
+    renderThread(state);
   });
 
   // Progress state management. `stepStatus` and `stepMeta` come from the real
@@ -248,6 +291,45 @@ function initAppState() {
 
   const stopBtn = $('#stop-btn');
   if (stopBtn) stopBtn.addEventListener('click', handleStop);
+
+  // The clarification card re-runs the same workflow with the user's answer.
+  const clarifyForm = $('#clarify-form');
+  if (clarifyForm) {
+    clarifyForm.addEventListener('submit', (event) => {
+      event.preventDefault();
+      const input = $('#clarify-input');
+      const answer = input ? input.value.trim() : '';
+      if (!answer) {
+        showToast('Answer the question to continue.', {
+          type: 'warning',
+          title: 'Clarification required',
+        });
+        if (input) input.focus();
+        return;
+      }
+      handleInvestigate(null, { clarification: answer });
+    });
+  }
+
+  // "New conversation" clears the thread so the next question starts fresh.
+  const newConversationBtn = $('#new-conversation-btn');
+  if (newConversationBtn) {
+    newConversationBtn.addEventListener('click', () => {
+      resetConversation();
+      resetWorkbench();
+      setQuestion('');
+      const input = $('#question-input');
+      if (input) {
+        input.placeholder = 'e.g. Why did our revenue drop this month?';
+        input.focus();
+      }
+      showToast('Started a new conversation.', {
+        type: 'info',
+        title: 'New conversation',
+        timeout: 4000,
+      });
+    });
+  }
 }
 
 /**
@@ -256,8 +338,12 @@ function initAppState() {
  * 
  * @param {Event} event - The click event from the investigate button
  */
-async function handleInvestigate(event) {
-  event.preventDefault();
+async function handleInvestigate(event, options = {}) {
+  if (event) event.preventDefault();
+  const clarification =
+    options && typeof options.clarification === 'string'
+      ? options.clarification.trim()
+      : '';
 
   const questionInput = $('#question-input');
   const question = questionInput ? questionInput.value.trim().slice(0, 200) : '';
@@ -325,6 +411,8 @@ async function handleInvestigate(event) {
     const stream = await answerStream(question, {
       runId,
       signal: controller.signal,
+      clarification: clarification || undefined,
+      conversationId: getQueryState().conversationId || undefined,
       onProgress: (event) => {
         if (!runTaskId && event.task_id) runTaskId = event.task_id;
         const index = STEP_INDEX[event.step_id];
@@ -359,9 +447,23 @@ async function handleInvestigate(event) {
       );
     } else if (stream.streamed) {
       if (stream.success && finalData) {
-        // The answer step finished: mark every step done and fill the bar.
-        finishProgress();
-        renderAnswerFromResponse(finalData);
+        if (finalData.status === 'needs_clarification') {
+          // The plan step finished but the analyst will not guess: show the
+          // question, leave Execute/Answer pending, and wait for the answer.
+          pauseProgress();
+          if (finalData.conversation_id) setConversation(finalData.conversation_id);
+          renderClarification(finalData);
+          showToast('The analyst needs one clarification before running SQL.', {
+            type: 'info',
+            title: 'Clarification needed',
+            timeout: 10000,
+          });
+        } else {
+          // The answer step finished: mark every step done and fill the bar.
+          finishProgress();
+          recordTurn(question, finalData);
+          renderAnswerFromResponse(finalData);
+        }
       } else {
         // Keep the failure visible on the stepper, reset the results area.
         const statuses = getProgressState().stepStatus;
@@ -393,6 +495,8 @@ async function handleInvestigate(event) {
       const result = await submitQuestion(question, {
         runId,
         signal: controller.signal,
+        clarification: clarification || undefined,
+        conversationId: getQueryState().conversationId || undefined,
       });
       if (result.cancelled) {
         resetWorkbench();
@@ -405,8 +509,23 @@ async function handleInvestigate(event) {
           { type: 'info', title: 'Stopped', timeout: 10000 },
         );
       } else if (result.success) {
-        finishProgress();
-        renderAnswerFromResponse(result.data);
+        if (result.data.status === 'needs_clarification') {
+          // No progress frames on the blocking path: record the finished plan
+          // step, then pause before Execute.
+          completeProgressStep(0, {});
+          pauseProgress();
+          if (result.data.conversation_id) setConversation(result.data.conversation_id);
+          renderClarification(result.data);
+          showToast('The analyst needs one clarification before running SQL.', {
+            type: 'info',
+            title: 'Clarification needed',
+            timeout: 10000,
+          });
+        } else {
+          finishProgress();
+          recordTurn(question, result.data);
+          renderAnswerFromResponse(result.data);
+        }
       } else {
         showToast(result.error || 'An investigation failed. Please try again.', {
           type: 'error',

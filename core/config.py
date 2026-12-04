@@ -42,9 +42,11 @@ ENV_KEYS: tuple[str, ...] = (
     "MAX_SQL_LENGTH",
     "STATEMENT_TIMEOUT_MS",
     "CONTEXT_BUDGET",
+    "SCHEMA_TOP_K",
     "WALL_CLOCK_S",
     "TRACE_DIR",
     "TRACE_SAMPLE_ROWS",
+    "METRICS_PATH",
     "ANSWER_CACHE",
     "ANSWER_CACHE_TTL_S",
 )
@@ -83,12 +85,17 @@ class Settings:
     max_sql_length: int
     statement_timeout_ms: int
     context_budget: int
+    # Tables shown in full when a schema is larger than this; the rest are named
+    # for `inspect_schema`. 0 disables retrieval and sends every table.
+    schema_top_k: int
     wall_clock_s: int
 
     # Observability (R-02, R-03)
     trace_dir: Path
     # Rows of each result kept as evidence in the report (0 keeps none).
     trace_sample_rows: int
+    # The governed metrics catalog the planner reads (see core/metrics.py).
+    metrics_path: Path
 
     # Answer cache: reuse a finished run for an identical question + data state.
     answer_cache: bool
@@ -165,11 +172,13 @@ class Settings:
                 source, "STATEMENT_TIMEOUT_MS", 15_000, problems, minimum=100
             ),
             context_budget=_int(source, "CONTEXT_BUDGET", 100_000, problems, minimum=500),
+            schema_top_k=_int(source, "SCHEMA_TOP_K", 12, problems, minimum=0),
             wall_clock_s=_int(source, "WALL_CLOCK_S", 600, problems, minimum=5),
             trace_dir=Path(_text(source, "TRACE_DIR", "traces")),
             trace_sample_rows=_int(
                 source, "TRACE_SAMPLE_ROWS", 5, problems, minimum=0
             ),
+            metrics_path=Path(_text(source, "METRICS_PATH", "metrics/catalog.json")),
             answer_cache=_flag(source, "ANSWER_CACHE", True, problems),
             answer_cache_ttl_s=_int(
                 source, "ANSWER_CACHE_TTL_S", 3600, problems, minimum=0
@@ -214,9 +223,11 @@ class Settings:
             "max_sql_length": self.max_sql_length,
             "statement_timeout_ms": self.statement_timeout_ms,
             "context_budget": self.context_budget,
+            "schema_top_k": self.schema_top_k,
             "wall_clock_s": self.wall_clock_s,
             "trace_dir": str(self.trace_dir),
             "trace_sample_rows": self.trace_sample_rows,
+            "metrics_path": str(self.metrics_path),
             "answer_cache": self.answer_cache,
             "answer_cache_ttl_s": self.answer_cache_ttl_s,
             "evidence_limits": self.evidence_limits,

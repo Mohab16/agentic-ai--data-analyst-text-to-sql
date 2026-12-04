@@ -53,6 +53,11 @@ def test_the_sql_tool_states_the_real_limits(toolset: Toolset, settings: Setting
     assert spec.parameters["required"] == ["sql"]
 
 
+def test_the_sql_tool_names_the_dialect(toolset: Toolset) -> None:
+    assert toolset.dialect == "sqlite"
+    assert "SQLite" in toolset.specs[0].description
+
+
 def test_every_spec_declares_its_required_arguments(toolset: Toolset) -> None:
     required = {spec.name: spec.parameters["required"] for spec in toolset.specs}
     assert required["inspect_schema"] == ["table"]

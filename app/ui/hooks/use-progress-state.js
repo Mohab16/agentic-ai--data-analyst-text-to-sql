@@ -211,6 +211,24 @@ function setRunning(running) {
   }
 }
 
+/**
+ * The run stopped before the next step could start (for example, the planner
+ * asked a clarifying question). Keep finished steps done, but do not leave the
+ * next step spinning as if work were still happening.
+ */
+function pause() {
+  const stepStatus = state.stepStatus.map((status) =>
+    status === 'running' ? 'pending' : status,
+  );
+  state = {
+    ...state,
+    isRunning: false,
+    stepStatus,
+    progressPct: completedPct(stepStatus),
+  };
+  notify();
+}
+
 /** The run completed: every step is done and the bar is full. */
 function finish() {
   const stepStatus = ['done', 'done', 'done'];
@@ -262,6 +280,7 @@ export {
   completeStep,
   failStep,
   setRunning,
+  pause,
   finish,
   getProgressPct,
   reset,

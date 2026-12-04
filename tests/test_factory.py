@@ -100,7 +100,7 @@ def test_wire_run_closes_the_database_even_on_failure(
     monkeypatch.setattr(
         wire,
         "schema_artifact",
-        lambda db, settings: AgentResult(status="ok", text="schema"),
+        lambda db, settings, question="": AgentResult(status="ok", text="schema"),
     )
     monkeypatch.setattr(wire, "build_agents", lambda settings, db, control=None: {})
     monkeypatch.setattr(wire, "execute", lambda *args, **kwargs: outcome)

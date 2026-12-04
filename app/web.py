@@ -29,6 +29,7 @@ import wire
 import app.trace_utils as trace_utils
 from core.config import Settings
 from core.control import RunControl
+from core.conversation import is_valid_conversation_id, new_conversation_id
 from core.trace import TraceStore
 from core.types import ConfigError, PlanInvalid, TraceEvent, new_task_id, to_dict
 
@@ -71,18 +72,27 @@ class QuestionRequest(BaseModel):
     question: str = Field(..., min_length=1, max_length=2000)
     # Optional client-chosen id, so an in-flight run can be cancelled.
     run_id: str | None = Field(default=None, max_length=64)
+    # The user's answer to a previous clarifying question. When present the
+    # planner sees it appended to the question, so the reading is unambiguous.
+    clarification: str | None = Field(default=None, max_length=500)
+    # Continue a multi-turn conversation. Omitted starts a new one.
+    conversation_id: str | None = Field(default=None, max_length=64)
 
 
 class PlanRequest(BaseModel):
     """A business question; returns the investigation plan only."""
 
     question: str = Field(..., min_length=1, max_length=2000)
+    clarification: str | None = Field(default=None, max_length=500)
+    conversation_id: str | None = Field(default=None, max_length=64)
 
 
 class InvestigateRequest(BaseModel):
     """A business question; returns plan + evidence, no answer."""
 
     question: str = Field(..., min_length=1, max_length=2000)
+    clarification: str | None = Field(default=None, max_length=500)
+    conversation_id: str | None = Field(default=None, max_length=64)
 
 
 class HealthResponse(BaseModel):
@@ -97,9 +107,14 @@ class AnswerResponse(BaseModel):
 
     task_id: str
     question: str
+    status: str = "done"
+    # The thread this answer belongs to; send it back to make a follow-up.
+    conversation_id: str | None = None
     plan: dict[str, Any] | None = None
     investigation: dict[str, Any] | None = None
     answer: dict[str, Any] | None = None
+    # Set when status is "needs_clarification": one question for the user.
+    clarification: str | None = None
     tokens_in: int
     tokens_out: int
     settings: dict[str, Any]
@@ -111,8 +126,11 @@ class PlanResponse(BaseModel):
 
     task_id: str
     question: str
+    status: str = "done"
+    conversation_id: str | None = None
     plan: dict[str, Any]
     summary: str
+    clarification: str | None = None
     tokens_in: int
     tokens_out: int
     settings: dict[str, Any]
@@ -123,11 +141,19 @@ class InvestigateResponse(BaseModel):
 
     task_id: str
     question: str
+    status: str = "done"
+    conversation_id: str | None = None
     plan: dict[str, Any] | None
     investigation: dict[str, Any] | None
+    clarification: str | None = None
     tokens_in: int
     tokens_out: int
     settings: dict[str, Any]
+
+
+def _conversation_id(value: str | None) -> str:
+    """A client id when it is path-safe, otherwise a fresh server one."""
+    return value if is_valid_conversation_id(value) else new_conversation_id()
 
 
 def _get_settings() -> Settings:
@@ -231,14 +257,18 @@ def _answer_payload(outcome: Any, question: str, settings: Settings) -> dict[str
             if result is not None
         )
 
+    status = outcome.state.status
     return {
         "task_id": outcome.state.task_id,
         "question": question,
+        "status": status,
+        "conversation_id": getattr(outcome, "conversation_id", None),
         "plan": to_dict(plan.data) if plan and plan.data else None,
         "investigation": (
             to_dict(investigation.data) if investigation and investigation.data else None
         ),
         "answer": to_dict(answer.data) if answer and answer.data else None,
+        "clarification": getattr(outcome, "clarification", None),
         "tokens_in": _tokens("tokens_in"),
         "tokens_out": _tokens("tokens_out"),
         "settings": settings.public_config(),
@@ -256,6 +286,7 @@ async def answer_question(request: QuestionRequest) -> AnswerResponse:
     settings = _get_settings()
     entry = _register_run(request.run_id, settings)
     control, task_id = entry if entry is not None else (None, None)
+    conversation_id = _conversation_id(request.conversation_id)
 
     try:
         # Run the blocking call in a thread (13.8): never block the event loop
@@ -266,6 +297,8 @@ async def answer_question(request: QuestionRequest) -> AnswerResponse:
             None,
             control=control,
             task_id=task_id,
+            clarification=request.clarification,
+            conversation_id=conversation_id,
         )
     except Exception as exc:
         raise HTTPException(
@@ -276,7 +309,9 @@ async def answer_question(request: QuestionRequest) -> AnswerResponse:
         _unregister_run(request.run_id)
 
     state = outcome.state
-    if state.status != "done":
+    # A clarification request is a successful plan step, not a failure: the
+    # client gets the question back and re-submits with an answer.
+    if state.status not in ("done", "needs_clarification"):
         raise HTTPException(
             status_code=500,
             detail={
@@ -308,6 +343,7 @@ async def answer_question_stream(request: QuestionRequest) -> StreamingResponse:
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     entry = _register_run(request.run_id, settings)
     control, task_id = entry if entry is not None else (None, None)
+    conversation_id = _conversation_id(request.conversation_id)
 
     def on_event(event: dict[str, Any]) -> None:
         # Called from the worker thread, so hop back onto the event loop.
@@ -322,13 +358,15 @@ async def answer_question_stream(request: QuestionRequest) -> StreamingResponse:
                 on_event,
                 control=control,
                 task_id=task_id,
+                clarification=request.clarification,
+                conversation_id=conversation_id,
             )
         except Exception as exc:  # noqa: BLE001 - surfaced to the client
             await queue.put({"type": "error", "message": str(exc)})
             return
         finally:
             _unregister_run(request.run_id)
-        if outcome.state.status != "done":
+        if outcome.state.status not in ("done", "needs_clarification"):
             await queue.put(
                 {"type": "error", "message": outcome.state.error or outcome.state.status}
             )
@@ -390,7 +428,13 @@ async def plan_question(request: PlanRequest) -> PlanResponse:
     loop = asyncio.get_running_loop()
 
     try:
-        outcome = await asyncio.to_thread(wire.plan_question, settings, request.question)
+        outcome = await asyncio.to_thread(
+            wire.plan_question,
+            settings,
+            request.question,
+            clarification=request.clarification,
+            conversation_id=request.conversation_id,
+        )
     except Exception as exc:
         raise HTTPException(
             status_code=500,
@@ -398,7 +442,7 @@ async def plan_question(request: PlanRequest) -> PlanResponse:
         ) from exc
 
     state = outcome.state
-    if state.status != "done":
+    if state.status not in ("done", "needs_clarification"):
         raise HTTPException(
             status_code=500,
             detail={
@@ -412,8 +456,11 @@ async def plan_question(request: PlanRequest) -> PlanResponse:
     return PlanResponse(
         task_id=state.task_id,
         question=request.question,
+        status=state.status,
+        conversation_id=getattr(outcome, "conversation_id", None),
         plan=to_dict(result.data) if result.data else {},
         summary=result.text,
+        clarification=getattr(outcome, "clarification", None),
         tokens_in=result.tokens_in,
         tokens_out=result.tokens_out,
         settings=settings.public_config(),
@@ -430,7 +477,13 @@ async def investigate_question(request: InvestigateRequest) -> InvestigateRespon
     loop = asyncio.get_running_loop()
 
     try:
-        outcome = await asyncio.to_thread(wire.investigate_question, settings, request.question)
+        outcome = await asyncio.to_thread(
+            wire.investigate_question,
+            settings,
+            request.question,
+            clarification=request.clarification,
+            conversation_id=request.conversation_id,
+        )
     except Exception as exc:
         raise HTTPException(
             status_code=500,
@@ -438,7 +491,7 @@ async def investigate_question(request: InvestigateRequest) -> InvestigateRespon
         ) from exc
 
     state = outcome.state
-    if state.status != "done":
+    if state.status not in ("done", "needs_clarification"):
         raise HTTPException(
             status_code=500,
             detail={
@@ -461,8 +514,11 @@ async def investigate_question(request: InvestigateRequest) -> InvestigateRespon
     return InvestigateResponse(
         task_id=state.task_id,
         question=request.question,
+        status=state.status,
+        conversation_id=getattr(outcome, "conversation_id", None),
         plan=to_dict(plan.data) if plan and plan.data else None,
         investigation=to_dict(investigation.data) if investigation and investigation.data else None,
+        clarification=getattr(outcome, "clarification", None),
         tokens_in=_tokens("tokens_in"),
         tokens_out=_tokens("tokens_out"),
         settings=settings.public_config(),

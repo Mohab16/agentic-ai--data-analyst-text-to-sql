@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from dataclasses import replace
 
 from agents.investigator import make_investigator
 from agents.planner import make_planner
@@ -18,9 +19,16 @@ from agents.reporter import make_reporter
 from core.cache import AnswerCache, cache_key
 from core.config import Settings
 from core.control import RunControl
+from core.conversation import (
+    ConversationStore,
+    Turn,
+    is_valid_conversation_id,
+    render_history,
+)
+from core.metrics import MetricsError, load_catalog, render_digest
 from core.orchestrator import AgentFn, RunOutcome, build_plan, execute, select_steps
 from core.trace import TraceSink, TraceStore
-from core.types import AgentResult, ToolError, new_task_id, to_dict
+from core.types import AgentResult, TaskState, ToolError, new_task_id, to_dict
 from db.base import Database, QueryResult
 from db.factory import build_database
 from llm.base import LLMClient
@@ -28,7 +36,8 @@ from llm.gated import GatedClient
 from llm.openai_client import OpenAICompatibleClient
 from llm.structured_client import StructuredToolClient
 from tools.registry import build_toolset
-from tools.schema import make_inspect_schema_tool, render_schema_digest
+from tools.retrieval import render_retrieved_digest
+from tools.schema import make_inspect_schema_tool
 from tools.sql import (
     make_error_details_tool,
     make_execute_sql_tool,
@@ -41,10 +50,47 @@ def open_database(settings: Settings) -> Database:
     return build_database(settings)
 
 
-def schema_artifact(database: Database, settings: Settings) -> AgentResult:
-    """The `schema` root artifact: a bounded digest of every table."""
-    text, _truncated = render_schema_digest(database.schema(), settings.context_budget)
+def schema_artifact(
+    database: Database, settings: Settings, question: str = ""
+) -> AgentResult:
+    """The `schema` root artifact: bounded detail for the tables a question needs.
+
+    A small schema is shown in full, and so is an empty question (as in
+    `--show-schema`). A larger one keeps the relevant tables in detail and names
+    the rest, so `inspect_schema` can reach any of them.
+    """
+    snapshot = database.schema()
+    question = (question or "").strip()
+    limit = settings.schema_top_k if question else 0
+    text, _selection = render_retrieved_digest(
+        snapshot,
+        question,
+        settings.context_budget,
+        pinned=_pinned_metric_tables(settings),
+        limit=limit,
+    )
+    # Text only: this artifact is prose, and `build_context` renders an artifact
+    # with a `data` payload as structured JSON, which would drop the digest.
     return AgentResult(status="ok", text=text)
+
+
+def _pinned_metric_tables(settings: Settings) -> tuple[str, ...]:
+    """Tables the governed metrics read. A malformed catalog is reported later."""
+    try:
+        catalog = load_catalog(settings.metrics_path)
+    except MetricsError:
+        return ()
+    return catalog.table_names()
+
+
+def metrics_artifact(settings: Settings) -> AgentResult:
+    """The `metrics` root artifact: the governed catalog digest the planner reads.
+
+    Raises `MetricsError` when the catalog is malformed; the run turns that into a
+    typed failure rather than silently planning without governance.
+    """
+    catalog = load_catalog(settings.metrics_path)
+    return AgentResult(status="ok", text=render_digest(catalog))
 
 
 def inspect_table(database: Database, table: str) -> str | ToolError:
@@ -145,6 +191,8 @@ def _run(
     on_event: Callable[[dict], None] | None = None,
     control: RunControl | None = None,
     task_id: str | None = None,
+    clarification: str | None = None,
+    conversation_id: str | None = None,
 ) -> RunOutcome:
     """Run the named steps of the fixed workflow, on one task and one trace.
 
@@ -160,28 +208,66 @@ def _run(
     if control is None:
         control = RunControl(deadline=time.monotonic() + settings.wall_clock_s)
     run_id = task_id or new_task_id()
+    # An id that cannot be a file name is not a conversation: drop it rather than
+    # carry it into the outcome as if it were one.
+    if not is_valid_conversation_id(conversation_id):
+        conversation_id = None
+    # The clarified reading is part of the question the planner sees, and part of
+    # the cache key, so the original and clarified runs never collide.
+    prompt_question = question
+    if clarification and clarification.strip():
+        prompt_question = f"{question}\n\nClarification: {clarification.strip()}"
+
+    conversations = ConversationStore.from_settings(settings)
+    conversation = (
+        conversations.load(conversation_id) if conversation_id else None
+    )
+    history_text = render_history(conversation)
+
     database = open_database(settings)
     try:
         artifacts = {
-            "question": AgentResult(status="ok", text=question),
-            "schema": schema_artifact(database, settings),
+            "question": AgentResult(status="ok", text=prompt_question),
+            "schema": schema_artifact(database, settings, prompt_question),
+            "history": AgentResult(status="ok", text=history_text),
         }
+        try:
+            artifacts["metrics"] = metrics_artifact(settings)
+        except MetricsError as exc:
+            return RunOutcome(
+                state=TaskState(
+                    task_id=run_id,
+                    status="error",
+                    error="metrics_invalid: " + "; ".join(exc.problems),
+                ),
+                artifacts={},
+                conversation_id=conversation_id,
+            )
 
         cache = AnswerCache.from_settings(settings) if settings.answer_cache else None
         key: str | None = None
         if cache is not None:
-            key = cache_key(settings, question, step_ids, artifacts["schema"].text)
+            key = cache_key(
+                settings,
+                prompt_question,
+                step_ids,
+                artifacts["schema"].text,
+                artifacts["metrics"].text,
+                history_text,
+            )
             hit = cache.load(key)
             if hit is not None:
-                outcome = hit.to_outcome()
+                outcome = replace(hit.to_outcome(), conversation_id=conversation_id)
                 outcome.artifacts["question"] = artifacts["question"]
                 outcome.artifacts["schema"] = artifacts["schema"]
+                outcome.artifacts["history"] = artifacts["history"]
                 if on_event is not None:
                     for event in hit.events:
                         try:
                             on_event({**event, "cached": True})
                         except Exception:  # noqa: BLE001 - listener boundary
                             break
+                _record_turn(conversations, conversation_id, prompt_question, outcome)
                 return outcome
 
         plan = select_steps(
@@ -198,8 +284,14 @@ def _run(
             artifacts,
             control=control,
         )
-        if cache is not None and key is not None and outcome.state.status == "done":
-            cache.store(key, question, outcome, recorded)
+        if conversation_id is not None:
+            outcome = replace(outcome, conversation_id=conversation_id)
+        if outcome.state.status == "done":
+            if cache is not None and key is not None:
+                # Store the prompt as the planner saw it, so a cache entry records
+                # the clarified reading, not just the original question.
+                cache.store(key, prompt_question, outcome, recorded)
+            _record_turn(conversations, conversation_id, prompt_question, outcome)
         return outcome
     finally:
         # A postgres connection is opened per run and must not outlive it.
@@ -209,19 +301,105 @@ def _run(
             close()
 
 
-def plan_question(settings: Settings, question: str) -> RunOutcome:
+def _record_turn(
+    conversations: ConversationStore,
+    conversation_id: str | None,
+    question: str,
+    outcome: RunOutcome,
+) -> None:
+    """Append a finished answer to the conversation, best effort.
+
+    A history write must never fail an answer: a full disk or a permission error
+    costs the next turn its context, not this turn its result.
+    """
+    if not conversation_id or not is_valid_conversation_id(conversation_id):
+        return
+    answer = outcome.artifacts.get("answer")
+    if answer is None or not isinstance(answer.data, dict):
+        return
+    try:
+        conversations.append(conversation_id, _turn_of(question, outcome))
+    except OSError:
+        pass
+
+
+def _turn_of(question: str, outcome: RunOutcome) -> Turn:
+    plan = outcome.artifacts.get("plan")
+    investigation = outcome.artifacts.get("investigate")
+    answer = outcome.artifacts.get("answer")
+
+    metric = ""
+    timeframe = ""
+    if plan is not None and isinstance(plan.data, dict):
+        metric = str(plan.data.get("metric_definition") or "")
+        span = plan.data.get("timeframe")
+        if isinstance(span, dict) and span.get("start"):
+            timeframe = (
+                f"{span.get('start')} .. {span.get('end')} "
+                f"({span.get('comparison') or 'none'})"
+            )
+
+    headline = ""
+    confidence = ""
+    if answer is not None and isinstance(answer.data, dict):
+        headline = str(answer.data.get("headline") or "")
+        confidence = str(answer.data.get("confidence") or "")
+
+    findings: list[str] = []
+    if investigation is not None and isinstance(investigation.data, dict):
+        for finding in investigation.data.get("findings") or []:
+            if isinstance(finding, dict) and finding.get("claim"):
+                findings.append(str(finding["claim"]))
+            if len(findings) >= 3:
+                break
+
+    return Turn(
+        question=question,
+        metric=metric,
+        timeframe=timeframe,
+        headline=headline,
+        confidence=confidence,
+        findings=tuple(findings),
+        task_id=outcome.state.task_id,
+    )
+
+
+def plan_question(
+    settings: Settings,
+    question: str,
+    clarification: str | None = None,
+    conversation_id: str | None = None,
+) -> RunOutcome:
     """Run the workflow's first step for real: question + schema in, plan out.
 
     Going through `execute` rather than calling the agent directly keeps the
     trace, the context budget, and the wall-clock check on the same path a full
-    run uses.
+    run uses. A plan that asks a clarifying question returns
+    `status="needs_clarification"` before any SQL runs.
     """
-    return _run(settings, question, ("plan",))
+    return _run(
+        settings,
+        question,
+        ("plan",),
+        clarification=clarification,
+        conversation_id=conversation_id,
+    )
 
 
-def investigate_question(settings: Settings, question: str) -> RunOutcome:
+def investigate_question(
+    settings: Settings,
+    question: str,
+    clarification: str | None = None,
+    conversation_id: str | None = None,
+) -> RunOutcome:
     """Plan, then investigate. The evidence, without the answer around it."""
-    return _run(settings, question, ("plan", "investigate"))
+    return _run(
+        settings,
+        question,
+        ("plan", "investigate"),
+        clarification=clarification,
+        conversation_id=conversation_id,
+    )
 
 
 def answer_question(
@@ -230,6 +408,8 @@ def answer_question(
     on_event: Callable[[dict], None] | None = None,
     control: RunControl | None = None,
     task_id: str | None = None,
+    clarification: str | None = None,
+    conversation_id: str | None = None,
 ) -> RunOutcome:
     """The whole workflow: plan, investigate, report.
 
@@ -237,7 +417,11 @@ def answer_question(
     fields the trace records), which is how the streaming endpoint reports real
     progress. ``control`` lets the transport cancel the run or enforce a
     deadline; the CLI omits it and gets one derived from `WALL_CLOCK_S`.
-    ``task_id`` lets the transport know the id before the run ends.
+    ``task_id`` lets the transport know the id before the run ends. ``clarification``
+    is the user's answer to a previous clarifying question; it is appended to the
+    question the planner sees. ``conversation_id`` makes this turn part of a
+    thread: the prior turns reach the planner, and this turn is appended to the
+    thread once it is answered.
     """
     return _run(
         settings,
@@ -246,4 +430,6 @@ def answer_question(
         on_event=on_event,
         control=control,
         task_id=task_id,
+        clarification=clarification,
+        conversation_id=conversation_id,
     )

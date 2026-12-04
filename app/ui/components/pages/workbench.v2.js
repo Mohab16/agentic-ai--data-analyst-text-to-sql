@@ -33,12 +33,16 @@ import { renderAnswerPanel, initAnswerPanel, updateConfidenceBadge, setConfidenc
 import { renderPlanTab, initPlanTab, updatePlanField, updateAnswerableStatus, updateChecksCount, updateAssumptions, updateBlockingGap } from '../organisms/plan-tab.js';
 import { renderSqlTab, initSqlTab, toggleSqlCard, scrollToSql, updateSqlTab } from '../organisms/sql-tab.js';
 import { renderChecksTab, initChecksTab, updateChecksTab, renderCheckItem } from '../organisms/checks-tab.js';
-import { $, on, off, setHtml, setText, hasClass, nodelistToArray, debounce } from '../../utils/dom.js';
+import { $, on, off, setHtml, setText, hasClass, nodelistToArray, debounce, escapeHtml } from '../../utils/dom.js';
+import { exportAnswerMarkdown, exportAnswerPdf } from '../../utils/export.js';
 import { fetchHealth, listTraces, submitQuestion, planQuestion, investigateQuestion } from '../../api/client.js';
 
 // Module-level storage for navigation callback
 let onNavigateToTracesCallback = null;
 let onViewChangeCallback = null;
+
+// The last answer rendered, so the Markdown/PDF buttons export what is on screen.
+let lastAnswer = null;
 
 // Store active navigation promise to prevent duplicate operations
 let activeNavPromise = null;
@@ -195,6 +199,20 @@ function initWorkbenchPage({ onInvestigate, onPresetSelect, onViewChange, onNavi
   // Initialize answer panel
   initAnswerPanel({});
 
+  // Export the answer currently on screen. `lastAnswer` is set by the render.
+  const exportMarkdown = $('#export-md-btn');
+  if (exportMarkdown) {
+    exportMarkdown.addEventListener('click', () => {
+      if (lastAnswer) exportAnswerMarkdown(lastAnswer);
+    });
+  }
+  const exportPdf = $('#export-pdf-btn');
+  if (exportPdf) {
+    exportPdf.addEventListener('click', () => {
+      if (lastAnswer) exportAnswerPdf(lastAnswer);
+    });
+  }
+
   // Initialize SQL tab
   initSqlTab({ onToggleSqlCard: toggleSqlCard, onScrollToSqlCard: scrollToSql });
 
@@ -338,6 +356,7 @@ async function switchView(view) {
  * Reset the workbench state (called when switching from traces back to workbench)
  */
 function resetWorkbench() {
+  lastAnswer = null;
   // Hide results, show empty state
   const resultsArea = $('#results-area');
   if (resultsArea) {
@@ -393,6 +412,14 @@ function resetWorkbench() {
   const inspectBtn = $('#inspect-trace-btn');
   if (inspectBtn) inspectBtn.style.display = 'none';
 
+  // Hide any pending clarification card and clear its answer.
+  const clarifyCard = $('#clarify-card');
+  if (clarifyCard) clarifyCard.style.display = 'none';
+  const clarifyInput = $('#clarify-input');
+  if (clarifyInput) clarifyInput.value = '';
+  const clarifyAmbiguities = $('#clarify-ambiguities');
+  if (clarifyAmbiguities) setHtml(clarifyAmbiguities, '');
+
   // Reset workbench tabs to Plan
   switchWorkbenchTab('plan');
 
@@ -433,6 +460,126 @@ function switchToTraces() {
 }
 
 /**
+ * Fill the Plan tab (and the Checks tab) from a plan payload.
+ * Shared by a finished answer and a run that stopped for clarification.
+ */
+function renderPlanDetails(plan) {
+  if (!plan) return;
+  updatePlanField('plan-metric', plan.metric_definition || '—');
+  const tf = plan.timeframe || {};
+  updatePlanField('plan-timeframe', tf.start && tf.end ? `${tf.start} to ${tf.end} (${tf.comparison || 'vs previous period'})` : '—');
+  updatePlanField('plan-granularity', tf.granularity || '—');
+  updatePlanField('plan-metric-type', plan.metric_type || '—');
+  updateAnswerableStatus(plan.answerable);
+  updateChecksCount(plan.checks ? plan.checks.length : 0);
+  updateAssumptions(plan.assumptions || []);
+  updateBlockingGap(plan.blocking_gap);
+}
+
+/**
+ * Render a run that stopped for clarification.
+ *
+ * The backend returns status "needs_clarification" with the plan step already
+ * finished and one question for the user. Show that question in place of the
+ * empty state; submitting the form re-runs the workflow with the answer, which
+ * `index.js` appends to the original question.
+ *
+ * @param {Object} data - AnswerResponse with status "needs_clarification"
+ */
+function renderClarification(data) {
+  lastAnswer = null;
+  const { task_id, plan, clarification } = data || {};
+  const settings = (data && data.settings) || {};
+  const tokensIn = Number(data && data.tokens_in) || 0;
+  const tokensOut = Number(data && data.tokens_out) || 0;
+
+  // Reveal the results area even if resetWorkbench() hid it at submit time.
+  const resultsArea = $('#results-area');
+  if (resultsArea) {
+    resultsArea.classList.remove('wb-loading');
+    resultsArea.removeAttribute('aria-busy');
+    resultsArea.style.display = 'flex';
+  }
+
+  const taskIdEl = $('#task-id');
+  if (taskIdEl) setText(taskIdEl, task_id || '—');
+  const headlineEl = $('#answer-headline');
+  if (headlineEl) setText(headlineEl, 'Clarification needed');
+
+  const runModel = $('#run-model');
+  if (runModel) setText(runModel, settings.llm_model || '—');
+  const runTokens = $('#run-tokens');
+  if (runTokens) {
+    setText(runTokens, `${(tokensIn + tokensOut).toLocaleString()} tokens`);
+  }
+  const runCached = $('#run-cached');
+  if (runCached) runCached.style.display = 'none';
+
+  // No answer exists yet, so there is no confidence to report.
+  const confBadge = $('#confidence-badge');
+  if (confBadge) updateConfidenceBadge('none', confBadge);
+  const confText = $('#confidence-text');
+  if (confText) setConfidenceText('none', confText);
+
+  // The run is not finished, but it is not "Ready" either: it is waiting.
+  const progressStatus = $('#progress-status');
+  if (progressStatus) {
+    progressStatus.textContent = 'Needs clarification';
+    progressStatus.dataset.state = 'ready';
+  }
+
+  // Swap the panel body for the clarification card.
+  const emptyState = $('#empty-state');
+  if (emptyState) emptyState.style.display = 'none';
+  const answerBody = $('#answer-body');
+  if (answerBody) answerBody.style.display = 'none';
+  const card = $('#clarify-card');
+  if (card) card.style.display = '';
+
+  const questionEl = $('#clarify-question');
+  if (questionEl) {
+    setText(questionEl, clarification || 'Could you add a little more detail?');
+  }
+
+  const ambiguities = plan && Array.isArray(plan.ambiguities) ? plan.ambiguities : [];
+  const ambiguityList = $('#clarify-ambiguities');
+  if (ambiguityList) {
+    if (ambiguities.length) {
+      ambiguityList.style.display = '';
+      setHtml(
+        ambiguityList,
+        ambiguities.map((item) => `<li>${escapeHtml(item)}</li>`).join('')
+      );
+    } else {
+      ambiguityList.style.display = 'none';
+      setHtml(ambiguityList, '');
+    }
+  }
+
+  const input = $('#clarify-input');
+  if (input) {
+    input.value = '';
+    // Focus after the browser paints, so the field is visible when it grabs focus.
+    setTimeout(() => input.focus(), 0);
+  }
+
+  renderPlanDetails(plan);
+  if (plan && plan.checks) renderChecksTab(plan.checks, plan);
+
+  // The plan step wrote a trace; let the reader inspect it.
+  const inspectBtn = $('#inspect-trace-btn');
+  if (inspectBtn) {
+    inspectBtn.style.display = 'inline-flex';
+    inspectBtn.onclick = async () => {
+      await switchView('traces');
+      if (task_id && typeof globalThis.selectTrace === 'function') {
+        globalThis.selectTrace(task_id);
+      }
+    };
+  }
+}
+
+/**
  * Render the answer panel with actual data from an API response
  * 
  * @param {Object} answerResponse - AnswerResponse from /answer endpoint
@@ -440,10 +587,15 @@ function switchToTraces() {
  * @param {Object} queryState - Current query state from use-query-state hook
  */
 function renderAnswerFromResponse(answerResponse, queryState) {
+  lastAnswer = answerResponse;
   const { task_id, question, plan, investigation, answer } = answerResponse;
   const settings = answerResponse.settings || {};
   const tokensIn = Number(answerResponse.tokens_in) || 0;
   const tokensOut = Number(answerResponse.tokens_out) || 0;
+
+  // A completed answer supersedes any clarification prompt.
+  const clarifyCard = $('#clarify-card');
+  if (clarifyCard) clarifyCard.style.display = 'none';
 
   // Make sure the results container is visible. resetWorkbench() hides it and
   // the header stays visible while a run is in flight, so the render step is
@@ -490,16 +642,26 @@ function renderAnswerFromResponse(answerResponse, queryState) {
   const confBadge = $('#confidence-badge');
   const confDot = $('#confidence-dot');
   const confText = $('#confidence-text');
-  // Cache bust 2026-11-30: force re-fetch
   const confidence = answer ? answer.confidence || 'medium' : 'low';
+  const confidenceScore =
+    answer && typeof answer.confidence_score === 'number'
+      ? answer.confidence_score
+      : undefined;
+  const confidenceReasons =
+    answer && Array.isArray(answer.confidence_reasons)
+      ? answer.confidence_reasons
+      : [];
   if (confBadge) {
-    updateConfidenceBadge(confidence, confBadge);
+    updateConfidenceBadge(confidence, confBadge, {
+      score: confidenceScore,
+      reasons: confidenceReasons,
+    });
   }
   if (confDot) {
     confDot.className = 'confidence-dot';
   }
   if (confText) {
-    setConfidenceText(confidence, confText);
+    setConfidenceText(confidence, confText, confidenceScore);
   }
 
   // Hide empty state, show answer body
@@ -540,17 +702,7 @@ function renderAnswerFromResponse(answerResponse, queryState) {
   updateCaveats(assumptions, limitations);
 
   // Render plan tab
-  if (plan) {
-    updatePlanField('plan-metric', plan.metric_definition || '—');
-    const tf = plan.timeframe || {};
-    updatePlanField('plan-timeframe', tf.start && tf.end ? `${tf.start} to ${tf.end} (${tf.comparison || 'vs previous period'})` : '—');
-    updatePlanField('plan-granularity', tf.granularity || '—');
-    updatePlanField('plan-metric-type', plan.metric_type || '—');
-    updateAnswerableStatus(plan.answerable);
-    updateChecksCount(plan.checks ? plan.checks.length : 0);
-    updateAssumptions(plan.assumptions || []);
-    updateBlockingGap(plan.blocking_gap);
-  }
+  renderPlanDetails(plan);
 
   // Render SQL tab (owned by the organism; it fills #sql-list + #sql-count).
   if (investigation) {
@@ -583,6 +735,7 @@ export {
   switchWorkbenchTab,
   switchToTraces,
   renderAnswerFromResponse,
+  renderClarification,
   showEmptyState,
   showAnswerBody,
   updateCaveats

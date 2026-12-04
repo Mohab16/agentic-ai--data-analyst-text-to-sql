@@ -36,6 +36,7 @@ from core.utils import is_slug as _is_slug
 from core.utils import slugify as _slugify
 from llm.base import LLMClient, LLMError, LLMRequest, Message
 from tools.registry import Toolset
+from tools.schema import dialect_label
 
 _FINDINGS_MAX = 10
 _CLAIM_LIMIT = 600
@@ -72,6 +73,9 @@ _SYSTEM = """You are the investigator of an AI data analyst.
 You receive one business question, the plan for answering it, and a database schema
 digest. Answer by running SQL through execute_sql, one statement at a time, and
 reading the results. If you did not see a number in a result, do not report it.
+
+The database is {dialect}. Write every statement in {dialect} syntax, using only
+its functions, operators, and casts; do not borrow another engine's.
 
 Rules:
 - A change is not a cause. Say what moved, list candidate explanations only as
@@ -214,6 +218,7 @@ def make_investigator(client: LLMClient, toolset: Toolset) -> AgentFn:
             max_tool_turns=settings.max_tool_turns,
             max_rows=settings.max_rows,
             timeout_ms=settings.statement_timeout_ms,
+            dialect=dialect_label(toolset.dialect),
         )
         messages: list[Message] = [Message(role="user", content=context)]
         tool_names: list[str] = []

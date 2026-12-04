@@ -168,6 +168,81 @@
   overflow-wrap: anywhere;
 }
 
+/* ---------- Clarification ---------- */
+
+.wb-clarify {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px;
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border-color));
+  border-radius: var(--radius-md);
+  background: var(--accent-soft);
+}
+
+.wb-clarify-eyebrow {
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.wb-clarify-question {
+  color: var(--text);
+  font-size: 16px;
+  font-weight: 650;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.wb-clarify-ambiguities {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.wb-clarify-ambiguities li {
+  position: relative;
+  padding-left: 18px;
+  color: var(--text-2);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+.wb-clarify-ambiguities li::before {
+  content: "?";
+  position: absolute;
+  left: 0;
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.wb-clarify-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.wb-clarify-input {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.wb-clarify-btn {
+  flex: none;
+}
+
+.wb-clarify-hint {
+  margin: 0;
+  color: var(--text-3);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
 /* ---------- Findings ---------- */
 
 .wb-answer-section {
@@ -414,6 +489,14 @@
   padding: 11px 20px;
   border-top: 1px solid var(--border-color);
   background: var(--bg);
+}
+
+.wb-answer-actions {
+  display: inline-flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
 }
 
 .wb-run-meta {

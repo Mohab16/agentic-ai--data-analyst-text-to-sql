@@ -164,6 +164,14 @@
   background: var(--surface-2);
 }
 
+.wb-chart-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-bottom: 8px;
+}
+
 .wb-chart-caption {
   margin-bottom: 8px;
   color: var(--text-3);
@@ -171,6 +179,43 @@
   font-weight: 650;
   letter-spacing: 0.08em;
   text-transform: uppercase;
+}
+
+.wb-chart-toolbar .wb-chart-caption {
+  margin-bottom: 0;
+}
+
+.wb-chart-actions {
+  display: inline-flex;
+  flex: none;
+  gap: 4px;
+}
+
+.wb-mini-btn {
+  padding: 2px 8px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-pill);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.6;
+  cursor: pointer;
+  transition:
+    background var(--transition-fast),
+    color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.wb-mini-btn:hover {
+  background: var(--surface-3);
+  color: var(--text);
+}
+
+.wb-chart-type.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 
 .wb-chart {
@@ -254,6 +299,12 @@
   background: var(--surface-3);
   color: var(--text-3);
   font-size: 10px;
+  letter-spacing: 0;
+}
+
+.wb-sql-result-label .wb-mini-btn {
+  margin-left: auto;
+  text-transform: none;
   letter-spacing: 0;
 }
 

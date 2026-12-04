@@ -94,9 +94,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="emit machine-readable JSON instead of text",
     )
     parser.add_argument(
+        "--clarify",
+        metavar="TEXT",
+        help="answer a clarifying question from a previous run, then investigate",
+    )
+    parser.add_argument(
+        "--conversation",
+        metavar="ID",
+        help="continue a multi-turn conversation under this id",
+    )
+    parser.add_argument(
         "--trace-dir",
         metavar="DIR",
         help="override TRACE_DIR for this run",
+    )
+    parser.add_argument(
+        "--metrics",
+        action="store_true",
+        help="print and validate the governed metrics catalog",
+    )
+    parser.add_argument(
+        "--metrics-path",
+        metavar="PATH",
+        help="override METRICS_PATH (the governed metrics catalog)",
     )
     parser.add_argument(
         "--show-schema",
@@ -166,9 +186,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     overrides: dict[str, str] = {}
     if args.trace_dir:
         overrides["TRACE_DIR"] = args.trace_dir
+    if args.metrics_path:
+        overrides["METRICS_PATH"] = args.metrics_path
 
     needs_llm = not (
-        args.dry_run or args.show_schema or args.inspect_table or args.query
+        args.dry_run or args.show_schema or args.inspect_table or args.query or args.metrics
     )
     try:
         settings = Settings.from_env({**os.environ, **overrides}, require_llm=needs_llm)
@@ -179,6 +201,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("see .env.example for the full list of variables", file=sys.stderr)
         return EXIT_CONFIG
 
+    if args.metrics:
+        return _show_metrics(settings)
+
     if args.eval is not None:
         return _run_eval(
             settings,
@@ -188,22 +213,43 @@ def main(argv: Sequence[str] | None = None) -> int:
             limit=args.eval_limit,
         )
 
+    question = (args.question or "").strip()
+
     if args.show_schema or args.inspect_table:
-        return _inspect(settings, show_all=args.show_schema, table=args.inspect_table)
+        return _inspect(
+            settings,
+            show_all=args.show_schema,
+            table=args.inspect_table,
+            question=question,
+        )
 
     if args.query:
         return _run_query(settings, args.query, explain=args.explain)
 
-    question = (args.question or "").strip()
     if not question:
         print("error: provide a question (see --help)", file=sys.stderr)
         return EXIT_USAGE
 
+    clarification = (args.clarify or "").strip() or None
+    conversation_id = (args.conversation or "").strip() or None
+
     if args.plan:
-        return _run_plan(settings, question, as_json=args.json)
+        return _run_plan(
+            settings,
+            question,
+            as_json=args.json,
+            clarification=clarification,
+            conversation_id=conversation_id,
+        )
 
     if args.investigate:
-        return _run_investigation(settings, question, as_json=args.json)
+        return _run_investigation(
+            settings,
+            question,
+            as_json=args.json,
+            clarification=clarification,
+            conversation_id=conversation_id,
+        )
 
     if args.dry_run:
         plan = build_plan(new_task_id(), max_steps=settings.max_steps)
@@ -232,13 +278,63 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(render_plan(plan, settings, question))
         return EXIT_OK
 
-    return _run_answer(settings, question, as_json=args.json)
+    return _run_answer(
+        settings,
+        question,
+        as_json=args.json,
+        clarification=clarification,
+        conversation_id=conversation_id,
+    )
 
 
-def _run_answer(settings: Settings, question: str, *, as_json: bool) -> int:
+def _clarification_exit(outcome: Any, question: str, *, as_json: bool) -> int:
+    """A run that stopped for a clarifying question is not a failure.
+
+    The plan step succeeded; the planner simply refuses to guess. Print the
+    question (and the plan it already has) and tell the reader how to continue.
+    """
+    plan = outcome.artifacts.get("plan")
+    text = getattr(outcome, "clarification", None) or "the planner needs more detail"
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "task_id": outcome.state.task_id,
+                    "question": question,
+                    "conversation_id": getattr(outcome, "conversation_id", None),
+                    "status": "needs_clarification",
+                    "clarification": text,
+                    "plan": plan.data if plan is not None else None,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+    else:
+        if plan is not None and plan.text:
+            print(plan.text)
+            print()
+        print("clarification needed:", text)
+        print('re-run with --clarify "your answer" to continue.')
+    return EXIT_OK
+
+
+def _run_answer(
+    settings: Settings,
+    question: str,
+    *,
+    as_json: bool,
+    clarification: str | None = None,
+    conversation_id: str | None = None,
+) -> int:
     """The whole workflow: plan, investigate, and the answer a reader asked for."""
     try:
-        outcome = wire.answer_question(settings, question)
+        outcome = wire.answer_question(
+            settings,
+            question,
+            clarification=clarification,
+            conversation_id=conversation_id,
+        )
     except BackendUnavailable as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_NOT_IMPLEMENTED
@@ -247,6 +343,9 @@ def _run_answer(settings: Settings, question: str, *, as_json: bool) -> int:
     plan = outcome.artifacts.get("plan")
     investigation = outcome.artifacts.get("investigate")
     answer = outcome.artifacts.get("answer")
+
+    if state.status == "needs_clarification":
+        return _clarification_exit(outcome, question, as_json=as_json)
 
     if state.status != "done":
         print(f"error: {state.error or state.status}", file=sys.stderr)
@@ -275,6 +374,7 @@ def _run_answer(settings: Settings, question: str, *, as_json: bool) -> int:
                 {
                     "task_id": state.task_id,
                     "question": question,
+                    "conversation_id": outcome.conversation_id,
                     "plan": plan.data if plan is not None else None,
                     "investigation": (
                         investigation.data if investigation is not None else None
@@ -303,15 +403,30 @@ def _run_answer(settings: Settings, question: str, *, as_json: bool) -> int:
     return EXIT_OK
 
 
-def _run_plan(settings: Settings, question: str, *, as_json: bool) -> int:
+def _run_plan(
+    settings: Settings,
+    question: str,
+    *,
+    as_json: bool,
+    clarification: str | None = None,
+    conversation_id: str | None = None,
+) -> int:
     """One model call: question + schema in, validated plan out."""
     try:
-        outcome = wire.plan_question(settings, question)
+        outcome = wire.plan_question(
+            settings,
+            question,
+            clarification=clarification,
+            conversation_id=conversation_id,
+        )
     except BackendUnavailable as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_NOT_IMPLEMENTED
 
     state = outcome.state
+    if state.status == "needs_clarification":
+        return _clarification_exit(outcome, question, as_json=as_json)
+
     if state.status != "done":
         print(f"error: {state.error or state.status}", file=sys.stderr)
         return EXIT_RUN_FAILED
@@ -323,6 +438,7 @@ def _run_plan(settings: Settings, question: str, *, as_json: bool) -> int:
                 {
                     "task_id": state.task_id,
                     "question": question,
+                    "conversation_id": getattr(outcome, "conversation_id", None),
                     "plan": result.data,
                     "summary": result.text,
                     "tokens_in": result.tokens_in,
@@ -340,10 +456,22 @@ def _run_plan(settings: Settings, question: str, *, as_json: bool) -> int:
     return EXIT_OK
 
 
-def _run_investigation(settings: Settings, question: str, *, as_json: bool) -> int:
+def _run_investigation(
+    settings: Settings,
+    question: str,
+    *,
+    as_json: bool,
+    clarification: str | None = None,
+    conversation_id: str | None = None,
+) -> int:
     """Plan, then investigate. Prints the evidence trail the answer will rest on."""
     try:
-        outcome = wire.investigate_question(settings, question)
+        outcome = wire.investigate_question(
+            settings,
+            question,
+            clarification=clarification,
+            conversation_id=conversation_id,
+        )
     except BackendUnavailable as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_NOT_IMPLEMENTED
@@ -351,6 +479,9 @@ def _run_investigation(settings: Settings, question: str, *, as_json: bool) -> i
     state = outcome.state
     plan = outcome.artifacts.get("plan")
     investigation = outcome.artifacts.get("investigate")
+
+    if state.status == "needs_clarification":
+        return _clarification_exit(outcome, question, as_json=as_json)
 
     if state.status != "done":
         print(f"error: {state.error or state.status}", file=sys.stderr)
@@ -379,6 +510,7 @@ def _run_investigation(settings: Settings, question: str, *, as_json: bool) -> i
                 {
                     "task_id": state.task_id,
                     "question": question,
+                    "conversation_id": getattr(outcome, "conversation_id", None),
                     "plan": plan.data if plan is not None else None,
                     "investigation": investigation.data if investigation is not None else None,
                     "tokens_in": _tokens(plan, investigation, field="tokens_in"),
@@ -417,6 +549,7 @@ def _run_eval(
     from evals.harness import (
         format_result,
         load_dataset,
+        render_calibration,
         render_json,
         render_summary,
         run_suite,
@@ -458,6 +591,8 @@ def _run_eval(
         print(render_json(suite))
     else:
         print()
+        print(render_calibration(suite))
+        print()
         print(render_summary(suite))
     return EXIT_OK if suite.passed == suite.total else EXIT_EVAL_FAILED
 
@@ -473,8 +608,46 @@ def _tokens(*results: AgentResult | None, field: str) -> int:
     return sum(getattr(result, field, 0) for result in results if result is not None)
 
 
-def _inspect(settings: Settings, *, show_all: bool, table: str | None) -> int:
-    """Schema inspection: the same adapter and renderer the agent will use."""
+def _show_metrics(settings: Settings) -> int:
+    """Print the governed metrics catalog and validate it against the schema."""
+    from core.metrics import (
+        MetricsError,
+        load_catalog,
+        render_report,
+        validate_against_schema,
+    )
+
+    try:
+        catalog = load_catalog(settings.metrics_path)
+    except MetricsError as exc:
+        print("metrics error:", file=sys.stderr)
+        for problem in exc.problems:
+            print(f"  - {problem}", file=sys.stderr)
+        return EXIT_CONFIG
+
+    try:
+        database = wire.open_database(settings)
+    except BackendUnavailable as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_NOT_IMPLEMENTED
+
+    problems = validate_against_schema(catalog, database.schema())
+    print(render_report(catalog, problems))
+    return EXIT_OK if not problems else EXIT_CONFIG
+
+
+def _inspect(
+    settings: Settings,
+    *,
+    show_all: bool,
+    table: str | None,
+    question: str = "",
+) -> int:
+    """Schema inspection: the same adapter and renderer the agent will use.
+
+    With a question, `--show-schema` shows the schema retrieval would send to the
+    planner: relevant tables in detail, the rest by name.
+    """
     try:
         database = wire.open_database(settings)
     except BackendUnavailable as exc:
@@ -482,7 +655,7 @@ def _inspect(settings: Settings, *, show_all: bool, table: str | None) -> int:
         return EXIT_NOT_IMPLEMENTED
 
     if show_all:
-        print(wire.schema_artifact(database, settings).text)
+        print(wire.schema_artifact(database, settings, question).text)
 
     if table is not None:
         result = wire.inspect_table(database, table)

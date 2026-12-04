@@ -359,6 +359,7 @@ def _introspect(
         backend="postgres",
         as_of=reference_date.isoformat(),
         tables=tuple(tables),
+        dialect="postgres",
         data_span=(span_start.isoformat(), span_end.isoformat()) if span_start and span_end else None,
         notes=_freshness_notes(reference_date, span_end) if span_end else (),
     )

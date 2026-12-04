@@ -45,6 +45,32 @@ def test_digest_states_the_backend_and_reference_date(database: MockDatabase) ->
     assert "as of: 2026-11-17" in text
 
 
+def test_digest_states_the_sql_dialect_and_syntax(database: MockDatabase) -> None:
+    text, _ = render_schema_digest(database.schema(), 24_000)
+    assert "dialect: sqlite" in text
+    assert "syntax: SQLite:" in text
+
+
+def test_a_dialectless_snapshot_renders_without_a_dialect_note() -> None:
+    snapshot = SchemaSnapshot(
+        backend="mock",
+        as_of="2026-01-01",
+        tables=(TableInfo(name="orders", columns=(), row_count=0),),
+    )
+    text, _ = render_schema_digest(snapshot, 10_000)
+    assert "dialect:" not in text
+    assert "syntax:" not in text
+
+
+def test_dialect_label_names_the_known_engines() -> None:
+    from tools.schema import dialect_label
+
+    assert dialect_label("sqlite") == "SQLite"
+    assert dialect_label("postgres") == "PostgreSQL"
+    assert dialect_label("postgresql") == "PostgreSQL"
+    assert dialect_label("") == "unknown"
+
+
 def test_digest_reports_the_partial_current_month(database: MockDatabase) -> None:
     text, _ = render_schema_digest(database.schema(), 24_000)
     assert "partial" in text

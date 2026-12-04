@@ -156,6 +156,18 @@ def test_the_instruction_states_the_real_limits(
     assert f"{settings.statement_timeout_ms} ms" in system
 
 
+def test_the_instruction_states_the_sql_dialect(
+    settings: Settings, database: Database, scripted_llm
+) -> None:
+    _result, client, toolset = run(
+        settings, database, scripted_llm, tool_turn(execute_call()), findings_payload()
+    )
+    system = client.requests[0].system
+    assert toolset.dialect == "sqlite"
+    assert "The database is SQLite." in system
+    assert "Write every statement in SQLite syntax" in system
+
+
 def test_the_instruction_states_the_findings_contract(
     settings: Settings, database: Database, scripted_llm
 ) -> None:

@@ -33,6 +33,9 @@ _METHOD_LIMIT = 240
 _QUESTION_LIMIT = 200
 _COMPARISON_LIMIT = 300
 _ASSUMPTIONS_MAX = 3
+_CLARIFICATION_LIMIT = 200
+_AMBIGUITY_LIMIT = 120
+_AMBIGUITIES_MAX = 3
 _DIMENSION_LIMIT = 40
 _MAX_DIMENSIONS = 6
 # A plan is guidance, not an essay. Three broad checks are enough for any
@@ -63,6 +66,8 @@ Reply with exactly one JSON object and nothing else: no prose, no code fences.
     {{"id": "c1", "question": "what this check answers", "method": "how to answer it, in words", "dimensions": ["columns to group by"]}}
   ],
   "blocking_gap": null,
+  "clarification": null,
+  "ambiguities": [],
   "assumptions": ["anything you had to decide"]
 }}
 
@@ -73,6 +78,15 @@ Rules:
 - start and end are real calendar dates, start on or before end.
 - metric_definition names the tables and columns a reader needs to reproduce the
   number, and states which rows count (status filter, excluded returns).
+- If the context lists GOVERNED METRICS and the question asks for one of them, use
+  that metric's definition exactly, including its tables, filters, and grain, and
+  start metric_definition with its id (e.g. "gross_revenue: ..."). Do not invent a
+  competing definition.
+- If the context contains a CONVERSATION SO FAR artifact, the current question may
+  refer back to it ("and in October?", "why?", "break that down by region"). Resolve
+  the reference from the most recent turn: keep its metric, grain, and filters
+  unless the question changes them, and substitute only what the new question names.
+  Plan for the current question alone; do not re-plan the earlier ones.
 - metric_type MUST be one of: "gross" (sum of line_total, no refund subtraction), "net" (sum of line_total minus refunds), or "both" (compute both). 
   If the question asks about "revenue drop", choose "gross" unless refunds are explicitly mentioned.
 - Write between 1 and {max_checks} checks, broad first. ids are c1, c2, ...
@@ -81,6 +95,11 @@ Rules:
 - Be brief: metric_definition under 200 characters, each method under 150
   characters, and at most 3 assumptions. Keep the entire JSON under 1500
   characters. Do not add fields beyond the example above.
+- If the question is ambiguous in a way that changes the answer (metric
+  definition, timeframe, comparison baseline, or which segment), set
+  "clarification" to one short question that resolves it, list the candidate
+  readings in "ambiguities", leave checks empty, and do not guess. If one reading
+  is clearly dominant, proceed and record the assumption instead.
 - If the schema cannot answer the question, set answerable to false, explain the
   missing data in blocking_gap, and leave checks empty. Never invent a table.
 - A plan tests hypotheses. It does not conclude causes.
@@ -190,7 +209,12 @@ def parse_plan_payload(payload: Any, *, max_checks: int) -> InvestigationPlan:
         gap = None
     gap_text = (gap or "").strip()
 
-    if answerable is True and not checks:
+    clarification = _clarification(payload.get("clarification"), problems)
+    ambiguities = _text_list(
+        payload.get("ambiguities"), "ambiguities", problems, limit=_AMBIGUITY_LIMIT
+    )[:_AMBIGUITIES_MAX]
+
+    if answerable is True and not checks and not clarification:
         problems.append("answerable is true, so checks must contain at least one check")
     if answerable is False:
         if not gap_text:
@@ -214,6 +238,8 @@ def parse_plan_payload(payload: Any, *, max_checks: int) -> InvestigationPlan:
         checks=tuple(checks),
         blocking_gap=gap_text or None,
         assumptions=tuple(assumptions),
+        clarification=clarification,
+        ambiguities=tuple(ambiguities),
     )
 
 
@@ -231,6 +257,11 @@ def render_plan_summary(plan: InvestigationPlan) -> str:
     ]
     if plan.blocking_gap:
         lines.append(f"blocking gap: {plan.blocking_gap}")
+    if plan.clarification:
+        lines.append(f"clarification: {plan.clarification}")
+    if plan.ambiguities:
+        lines.append("ambiguities:")
+        lines.extend(f"  - {ambiguity}" for ambiguity in plan.ambiguities)
 
     if not plan.checks:
         lines.append("checks: none")
@@ -359,7 +390,9 @@ def _text(value: Any, field: str, problems: list[str], *, limit: int = _TEXT_LIM
     return text[:limit]
 
 
-def _text_list(value: Any, field: str, problems: list[str]) -> list[str]:
+def _text_list(
+    value: Any, field: str, problems: list[str], *, limit: int = _TEXT_LIMIT
+) -> list[str]:
     if value is None:
         return []
     if not isinstance(value, list):
@@ -370,8 +403,26 @@ def _text_list(value: Any, field: str, problems: list[str]) -> list[str]:
         if not isinstance(item, str) or not item.strip():
             problems.append(f"{field}[{index}] must be a non-empty string")
             continue
-        items.append(item.strip()[: _TEXT_LIMIT])
+        items.append(item.strip()[:limit])
     return items
+
+
+def _clarification(value: Any, problems: list[str]) -> str | None:
+    """One clarifying question, or None. Empty/null means "proceed"."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        problems.append("clarification must be a string or null")
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if len(text) > _CLARIFICATION_LIMIT:
+        problems.append(
+            f"clarification is longer than {_CLARIFICATION_LIMIT} characters"
+        )
+        return text[:_CLARIFICATION_LIMIT]
+    return text
 
 
 def _metric_type(value: Any, problems: list[str]) -> str:

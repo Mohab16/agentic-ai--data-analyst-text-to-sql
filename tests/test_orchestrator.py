@@ -35,6 +35,8 @@ def roots(question: str = "why did revenue drop?") -> dict[str, AgentResult]:
     return {
         "question": AgentResult(status="ok", text=question),
         "schema": AgentResult(status="ok", text="tables: orders, order_items"),
+        "metrics": AgentResult(status="ok", text="gross_revenue: SUM(line_total)"),
+        "history": AgentResult(status="ok", text=""),
     }
 
 
@@ -58,7 +60,15 @@ def test_happy_path_completes_every_step(settings: Settings) -> None:
     assert outcome.state.status == "done"
     assert outcome.state.steps_completed == 3
     assert outcome.state.current_step is None
-    assert set(outcome.artifacts) == {"question", "schema", "plan", "investigate", "answer"}
+    assert set(outcome.artifacts) == {
+        "question",
+        "schema",
+        "metrics",
+        "history",
+        "plan",
+        "investigate",
+        "answer",
+    }
 
 
 def test_one_trace_event_per_step_in_order(settings: Settings) -> None:
@@ -181,6 +191,47 @@ def test_agent_error_stops_the_workflow(settings: Settings) -> None:
     assert trace.events[-1].outcome == "error"
 
 
+def test_a_clarifying_plan_stops_before_any_sql(settings: Settings) -> None:
+    trace = RecordingTrace()
+
+    def planner(_ctx: str, _settings: Settings) -> AgentResult:
+        return AgentResult(
+            status="ok",
+            text="planned",
+            data={
+                "answerable": True,
+                "checks": [],
+                "clarification": "Gross revenue or net revenue?",
+            },
+        )
+
+    def investigator(_ctx: str, _settings: Settings) -> AgentResult:
+        raise AssertionError("the investigator must not run before clarification")
+
+    outcome = execute(
+        build_plan("tsk_1"),
+        agents(planner=planner, investigator=investigator),
+        settings,
+        trace,
+        roots(),
+    )
+
+    assert outcome.state.status == "needs_clarification"
+    assert outcome.clarification == "Gross revenue or net revenue?"
+    assert outcome.state.current_step is None
+    assert outcome.state.steps_completed == 1
+    assert [event.step_id for event in trace.events] == ["plan"]
+    assert "investigate" not in outcome.artifacts
+
+
+def test_a_plan_without_a_clarification_still_finishes(settings: Settings) -> None:
+    outcome = execute(
+        build_plan("tsk_1"), agents(), settings, RecordingTrace(), roots()
+    )
+    assert outcome.state.status == "done"
+    assert outcome.clarification is None
+
+
 def test_raising_agent_becomes_a_typed_error(settings: Settings) -> None:
     def explode(ctx: str, _settings: Settings) -> AgentResult:
         raise RuntimeError("boom")
@@ -264,5 +315,5 @@ def test_state_is_never_left_running(settings: Settings) -> None:
 
 
 def test_root_artifact_names_are_declared() -> None:
-    assert ROOT_ARTIFACTS == ("question", "schema")
+    assert ROOT_ARTIFACTS == ("question", "schema", "metrics", "history")
     validate_plan(build_plan("tsk_1"), AGENT_KEYS, ROOT_ARTIFACTS)

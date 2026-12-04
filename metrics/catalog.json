@@ -1,0 +1,70 @@
+{
+  "metrics": [
+    {
+      "id": "gross_revenue",
+      "label": "Gross revenue",
+      "description": "Line-item revenue before refunds.",
+      "definition": "SUM(order_items.line_total), joined to orders on order_items.order_id = orders.id. Gross: no refund subtraction. State the order-status filter explicitly.",
+      "tables": ["order_items", "orders"],
+      "columns": [
+        "order_items.line_total",
+        "order_items.order_id",
+        "orders.id",
+        "orders.status"
+      ],
+      "filters": [
+        "Default: include every order status; state any status filter in the plan."
+      ],
+      "synonyms": ["revenue", "sales", "turnover", "gross sales"],
+      "owner": "finance",
+      "version": 1
+    },
+    {
+      "id": "net_revenue",
+      "label": "Net revenue after refunds",
+      "description": "Gross line-item revenue minus refunds.",
+      "definition": "SUM(order_items.line_total) - COALESCE(SUM(returns.refund_amount), 0), with returns LEFT JOINed on returns.order_item_id = order_items.id so an item is not multiplied.",
+      "tables": ["order_items", "orders", "returns"],
+      "columns": [
+        "order_items.line_total",
+        "order_items.id",
+        "returns.order_item_id",
+        "returns.refund_amount"
+      ],
+      "filters": ["Aggregate returns at the order-item grain before subtracting."],
+      "synonyms": ["net revenue", "revenue after returns", "net sales"],
+      "owner": "finance",
+      "version": 1
+    },
+    {
+      "id": "return_rate_units",
+      "label": "Return rate (units)",
+      "description": "Returned units divided by sold units.",
+      "definition": "SUM(returns.quantity) / SUM(order_items.quantity) as REAL. LEFT JOIN returns to sold order_items with COALESCE on the numerator; sold items exclude cancelled/refunded orders.",
+      "tables": ["order_items", "returns", "orders"],
+      "columns": [
+        "returns.quantity",
+        "order_items.quantity",
+        "returns.order_item_id",
+        "orders.status"
+      ],
+      "filters": [
+        "Start FROM order_items and LEFT JOIN returns, so unreturned sales stay in the denominator."
+      ],
+      "synonyms": ["return rate", "returns rate", "return %"],
+      "owner": "operations",
+      "version": 1
+    },
+    {
+      "id": "order_count",
+      "label": "Order count",
+      "description": "Distinct orders placed.",
+      "definition": "COUNT(DISTINCT orders.id) over the chosen period and status filter. Count orders once, not items.",
+      "tables": ["orders"],
+      "columns": ["orders.id", "orders.order_date", "orders.status"],
+      "synonyms": ["orders", "order volume", "number of orders"],
+      "owner": "sales",
+      "version": 1
+    }
+  ]
+}

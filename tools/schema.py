@@ -18,16 +18,52 @@ InspectSchemaTool = Callable[[str], str | ToolError]
 
 _VALUE_WIDTH = 40
 
+_DIALECT_LABELS = {
+    "sqlite": "SQLite",
+    "postgres": "PostgreSQL",
+    "postgresql": "PostgreSQL",
+}
 
-def render_schema_digest(snapshot: SchemaSnapshot, budget: int) -> tuple[str, bool]:
+# One line of dialect-specific syntax, stated so the model writes the dialect it
+# actually runs against instead of guessing another engine's functions.
+_DIALECT_NOTES = {
+    "sqlite": (
+        "SQLite: bucket dates with date()/strftime(), concatenate with ||, "
+        "page with LIMIT/OFFSET, booleans are stored as 0/1"
+    ),
+    "postgres": (
+        "PostgreSQL: bucket dates with date_trunc(), cast with ::, compare "
+        "case-insensitively with ILIKE, page with LIMIT/OFFSET"
+    ),
+}
+
+
+def dialect_label(dialect: str) -> str:
+    """A human name for a dialect id, for prompts and tool descriptions."""
+    normalized = (dialect or "").strip().lower()
+    return _DIALECT_LABELS.get(normalized, normalized or "unknown")
+
+
+def render_schema_digest(
+    snapshot: SchemaSnapshot, budget: int, *, total_tables: int | None = None
+) -> tuple[str, bool]:
     """Compact schema, truncated at table boundaries so no column line is cut.
 
-    Returns `(text, truncated)`. `text` never exceeds `budget`.
+    ``total_tables`` lets a retrieval subset report the size of the real schema
+    in the header. Returns `(text, truncated)`; `text` never exceeds `budget`.
     """
+    total = total_tables if total_tables is not None else len(snapshot.tables)
+    facts = []
+    if snapshot.dialect:
+        facts.append(f"dialect: {snapshot.dialect}")
+    facts.append(f"backend: {snapshot.backend}")
     header = [
-        f"DATABASE SCHEMA (backend: {snapshot.backend}, as of: {snapshot.as_of}, "
-        f"tables: {len(snapshot.tables)})",
+        f"DATABASE SCHEMA ({', '.join(facts)}, as of: {snapshot.as_of}, "
+        f"tables: {total})",
     ]
+    note = _DIALECT_NOTES.get((snapshot.dialect or "").strip().lower())
+    if note:
+        header.append(f"syntax: {note}")
     if snapshot.data_span is not None:
         header.append(f"data span: {snapshot.data_span[0]} .. {snapshot.data_span[1]}")
     for note in snapshot.notes:

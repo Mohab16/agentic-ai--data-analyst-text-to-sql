@@ -36,10 +36,19 @@ def _client(monkeypatch) -> TestClient:
     return TestClient(web.app)
 
 
-def _outcome(task_id: str = "tsk_test", status: str = "done", error: str | None = None):
+def _outcome(
+    task_id: str = "tsk_test",
+    status: str = "done",
+    error: str | None = None,
+    clarification: str | None = None,
+    artifacts: dict | None = None,
+    conversation_id: str | None = None,
+):
     return SimpleNamespace(
         state=SimpleNamespace(task_id=task_id, status=status, error=error),
-        artifacts={},
+        artifacts=artifacts if artifacts is not None else {},
+        clarification=clarification,
+        conversation_id=conversation_id,
     )
 
 
@@ -116,7 +125,15 @@ def test_stream_emits_progress_then_result(monkeypatch):
         ("answer", "reporter"),
     ]
 
-    def fake_answer(settings, question, on_event=None, control=None, task_id=None):
+    def fake_answer(
+        settings,
+        question,
+        on_event=None,
+        control=None,
+        task_id=None,
+        clarification=None,
+        conversation_id=None,
+    ):
         for step_id, agent in steps:
             on_event(to_dict(_event(step_id=step_id, agent=agent)))
         return _outcome()
@@ -145,7 +162,15 @@ def test_stream_emits_progress_then_result(monkeypatch):
 
 
 def test_stream_reports_error_without_result(monkeypatch):
-    def fake_answer(settings, question, on_event=None, control=None, task_id=None):
+    def fake_answer(
+        settings,
+        question,
+        on_event=None,
+        control=None,
+        task_id=None,
+        clarification=None,
+        conversation_id=None,
+    ):
         return _outcome(task_id="tsk_x", status="error", error="boom")
 
     monkeypatch.setattr(wire, "answer_question", fake_answer)
@@ -159,7 +184,15 @@ def test_stream_reports_error_without_result(monkeypatch):
 
 
 def test_stream_reports_exception_as_error(monkeypatch):
-    def fake_answer(settings, question, on_event=None, control=None, task_id=None):
+    def fake_answer(
+        settings,
+        question,
+        on_event=None,
+        control=None,
+        task_id=None,
+        clarification=None,
+        conversation_id=None,
+    ):
         raise RuntimeError("upstream exploded")
 
     monkeypatch.setattr(wire, "answer_question", fake_answer)
@@ -182,6 +215,201 @@ def test_answer_payload_reports_a_cache_hit(monkeypatch):
     payload = web._answer_payload(outcome, "q", settings)
     assert payload["cached"] is True
     assert payload["task_id"] == "tsk_1"
+
+
+# ---------------------------------------------------------------------------
+# Clarification
+# ---------------------------------------------------------------------------
+
+
+def test_stream_returns_a_clarification_as_a_result(monkeypatch):
+    def fake_answer(
+        settings,
+        question,
+        on_event=None,
+        control=None,
+        task_id=None,
+        clarification=None,
+        conversation_id=None,
+    ):
+        return _outcome(
+            task_id="tsk_c",
+            status="needs_clarification",
+            clarification="Gross revenue or net revenue?",
+        )
+
+    monkeypatch.setattr(wire, "answer_question", fake_answer)
+    client = _client(monkeypatch)
+
+    with client.stream("POST", "/answer/stream", json={"question": "revenue?"}) as res:
+        assert res.status_code == 200
+        frames = _frames(res)
+
+    assert frames[-1]["type"] == "result"
+    assert frames[-1]["data"]["status"] == "needs_clarification"
+    assert frames[-1]["data"]["clarification"] == "Gross revenue or net revenue?"
+
+
+def test_stream_forwards_the_clarification_to_the_worker(monkeypatch):
+    seen: dict = {}
+
+    def fake_answer(
+        settings,
+        question,
+        on_event=None,
+        control=None,
+        task_id=None,
+        clarification=None,
+        conversation_id=None,
+    ):
+        seen["clarification"] = clarification
+        return _outcome()
+
+    monkeypatch.setattr(wire, "answer_question", fake_answer)
+    client = _client(monkeypatch)
+
+    with client.stream(
+        "POST", "/answer/stream", json={"question": "revenue?", "clarification": "net"}
+    ) as res:
+        list(_frames(res))
+
+    assert seen["clarification"] == "net"
+
+
+def test_blocking_answer_returns_a_clarification(monkeypatch):
+    def fake_answer(
+        settings,
+        question,
+        on_event=None,
+        control=None,
+        task_id=None,
+        clarification=None,
+        conversation_id=None,
+    ):
+        return _outcome(
+            task_id="tsk_c",
+            status="needs_clarification",
+            clarification="Gross revenue or net revenue?",
+        )
+
+    monkeypatch.setattr(wire, "answer_question", fake_answer)
+    client = _client(monkeypatch)
+
+    res = client.post("/answer", json={"question": "revenue?"})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["status"] == "needs_clarification"
+    assert body["clarification"] == "Gross revenue or net revenue?"
+
+
+def test_answer_payload_still_reports_a_done_status(monkeypatch):
+    settings = Settings.from_env({}, require_llm=False)
+    payload = web._answer_payload(_outcome(), "q", settings)
+    assert payload["status"] == "done"
+    assert payload["clarification"] is None
+
+
+# ---------------------------------------------------------------------------
+# Multi-turn conversation
+# ---------------------------------------------------------------------------
+
+
+def test_stream_returns_a_generated_conversation_id(monkeypatch):
+    seen: dict = {}
+
+    def fake_answer(
+        settings,
+        question,
+        on_event=None,
+        control=None,
+        task_id=None,
+        clarification=None,
+        conversation_id=None,
+    ):
+        seen["id"] = conversation_id
+        return _outcome(conversation_id=conversation_id)
+
+    monkeypatch.setattr(wire, "answer_question", fake_answer)
+    client = _client(monkeypatch)
+
+    with client.stream("POST", "/answer/stream", json={"question": "orders?"}) as res:
+        frames = _frames(res)
+
+    assert seen["id"] and seen["id"].startswith("conv_")
+    assert frames[-1]["data"]["conversation_id"] == seen["id"]
+
+
+def test_stream_continues_a_client_conversation(monkeypatch):
+    seen: dict = {}
+
+    def fake_answer(
+        settings,
+        question,
+        on_event=None,
+        control=None,
+        task_id=None,
+        clarification=None,
+        conversation_id=None,
+    ):
+        seen["id"] = conversation_id
+        return _outcome(conversation_id=conversation_id)
+
+    monkeypatch.setattr(wire, "answer_question", fake_answer)
+    client = _client(monkeypatch)
+
+    with client.stream(
+        "POST", "/answer/stream", json={"question": "and in October?", "conversation_id": "conv_abc"}
+    ) as res:
+        frames = _frames(res)
+
+    assert seen["id"] == "conv_abc"
+    assert frames[-1]["data"]["conversation_id"] == "conv_abc"
+
+
+def test_an_unsafe_conversation_id_is_replaced(monkeypatch):
+    seen: dict = {}
+
+    def fake_answer(
+        settings,
+        question,
+        on_event=None,
+        control=None,
+        task_id=None,
+        clarification=None,
+        conversation_id=None,
+    ):
+        seen["id"] = conversation_id
+        return _outcome(conversation_id=conversation_id)
+
+    monkeypatch.setattr(wire, "answer_question", fake_answer)
+    client = _client(monkeypatch)
+
+    with client.stream(
+        "POST", "/answer/stream", json={"question": "x", "conversation_id": "../escape"}
+    ) as res:
+        _frames(res)
+
+    assert seen["id"] != "../escape"
+    assert seen["id"].startswith("conv_")
+
+
+def test_blocking_answer_returns_the_conversation_id(monkeypatch):
+    def fake_answer(
+        settings,
+        question,
+        on_event=None,
+        control=None,
+        task_id=None,
+        clarification=None,
+        conversation_id=None,
+    ):
+        return _outcome(conversation_id=conversation_id)
+
+    monkeypatch.setattr(wire, "answer_question", fake_answer)
+    client = _client(monkeypatch)
+
+    body = client.post("/answer", json={"question": "orders?"}).json()
+    assert body["conversation_id"].startswith("conv_")
 
 
 # ---------------------------------------------------------------------------

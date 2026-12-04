@@ -165,13 +165,10 @@ function lineChart(labelHeader, valueHeader, pairs) {
 }
 
 /**
- * Build an evidence chart for a query, or null when the data is ambiguous.
- *
- * @param {string[]} columns
- * @param {string} preview
- * @returns {{type: 'bar'|'line', caption: string, svg: string}|null}
+ * A chart's data, or null when the preview is not chartable.
+ * Exactly one numeric column is required; the first other column is the label.
  */
-export function buildEvidenceChart(columns, preview) {
+function chartData(columns, preview) {
   const parsed = parsePreviewTable(columns, preview);
   if (!parsed) return null;
   const { header, rows } = parsed;
@@ -192,9 +189,47 @@ export function buildEvidenceChart(columns, preview) {
     .filter((p) => p.value !== null);
   if (pairs.length < 2) return null;
 
-  if (looksTemporal(header[labelCol], pairs.map((p) => p.label))) {
-    return lineChart(header[labelCol], header[valueCol], pairs);
+  return { header, labelCol, valueCol, pairs };
+}
+
+/**
+ * The type the data implies: a temporal label is a line, a negative value is a
+ * line (bars are drawn from zero), everything else is a bar.
+ */
+export function pickChartType(columns, preview) {
+  const data = chartData(columns, preview);
+  if (!data) return null;
+  const labels = data.pairs.map((p) => p.label);
+  if (looksTemporal(data.header[data.labelCol], labels)) return 'line';
+  if (data.pairs.some((p) => p.value < 0)) return 'line';
+  return 'bar';
+}
+
+/**
+ * Build a chart of a requested type, or null when the data is not chartable.
+ *
+ * @param {string[]} columns
+ * @param {string} preview
+ * @param {'bar'|'line'|null} [type] - null uses the data's implied type
+ * @returns {{type: 'bar'|'line', caption: string, svg: string}|null}
+ */
+export function buildChart(columns, preview, type = null) {
+  const data = chartData(columns, preview);
+  if (!data) return null;
+  const chosen = type === 'bar' || type === 'line' ? type : pickChartType(columns, preview);
+  if (chosen === 'line') {
+    return lineChart(data.header[data.labelCol], data.header[data.valueCol], data.pairs);
   }
-  if (pairs.some((p) => p.value < 0)) return null;
-  return horizontalBars(header[labelCol], header[valueCol], pairs);
+  return horizontalBars(data.header[data.labelCol], data.header[data.valueCol], data.pairs);
+}
+
+/**
+ * Build an evidence chart for a query, or null when the data is ambiguous.
+ *
+ * @param {string[]} columns
+ * @param {string} preview
+ * @returns {{type: 'bar'|'line', caption: string, svg: string}|null}
+ */
+export function buildEvidenceChart(columns, preview) {
+  return buildChart(columns, preview, null);
 }

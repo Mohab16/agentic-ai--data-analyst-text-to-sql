@@ -383,7 +383,12 @@ function renderArtifact(step) {
     if (Array.isArray(artifact.queries)) push('Queries', artifact.queries.length);
   } else if (step.step_id === 'answer') {
     push('Headline', artifact.headline);
-    push('Confidence', artifact.confidence);
+    push(
+      'Confidence',
+      typeof artifact.confidence_score === 'number'
+        ? `${artifact.confidence} (${artifact.confidence_score}/100)`
+        : artifact.confidence
+    );
   }
 
   const summary = rows.length

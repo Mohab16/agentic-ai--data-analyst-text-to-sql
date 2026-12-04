@@ -28,7 +28,7 @@ from core.config import Settings
 from core.types import QueryRecord, ToolError
 from db.base import Database, QueryResult
 from llm.base import ToolCall, ToolSpec
-from tools.schema import make_inspect_schema_tool
+from tools.schema import dialect_label, make_inspect_schema_tool
 from tools.sql import (
     make_error_details_tool,
     make_execute_sql_tool,
@@ -66,10 +66,11 @@ class Toolset:
 
     def __init__(self, database: Database, settings: Settings) -> None:
         self._settings = settings
+        self._dialect = getattr(database, "dialect", "")
         self._execute = make_execute_sql_tool(database, settings)
         self._inspect = make_inspect_schema_tool(database)
         self._details = make_error_details_tool(database)
-        self._specs = _build_specs(settings)
+        self._specs = _build_specs(settings, self._dialect)
         self._handlers: dict[str, Callable[[dict[str, Any]], ToolOutcome]] = {
             EXECUTE_SQL: self._execute_sql,
             INSPECT_SCHEMA: self._inspect_schema,
@@ -89,6 +90,11 @@ class Toolset:
     @property
     def specs(self) -> tuple[ToolSpec, ...]:
         return self._specs
+
+    @property
+    def dialect(self) -> str:
+        """The SQL dialect this toolset executes, e.g. "sqlite" or "postgres"."""
+        return self._dialect
 
     @property
     def failure_allowance(self) -> int:
@@ -289,14 +295,16 @@ def _as_outcome(result: str | ToolError) -> ToolOutcome:
     return ToolOutcome(text=result, ok=True)
 
 
-def _build_specs(settings: Settings) -> tuple[ToolSpec, ...]:
+def _build_specs(settings: Settings, dialect: str = "") -> tuple[ToolSpec, ...]:
+    label = dialect_label(dialect)
+    dialect_clause = f" {label}" if dialect else ""
     return (
         ToolSpec(
             name=EXECUTE_SQL,
             description=(
-                "Run exactly one read-only SELECT and return its rows. Writes, DDL, "
-                "PRAGMA, ATTACH, and multiple statements are refused before "
-                f"execution. At most {settings.max_rows} rows; the statement is "
+                f"Run exactly one read-only{dialect_clause} SELECT and return its rows. "
+                "Writes, DDL, PRAGMA, ATTACH, and multiple statements are refused "
+                f"before execution. At most {settings.max_rows} rows; the statement is "
                 f"cancelled after {settings.statement_timeout_ms} ms. On failure the "
                 "message carries an error_id for get_query_error_details. A zero-row "
                 "result is a valid finding."

@@ -318,6 +318,7 @@ def _introspect(
         backend="mock",
         as_of=as_of,
         tables=tuple(tables),
+        dialect="sqlite",
         data_span=data_span,
         notes=notes,
     )

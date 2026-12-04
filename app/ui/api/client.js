@@ -97,14 +97,22 @@ export async function getTrace(taskId) {
  *   On success: data contains the AnswerResponse shape
  *   On error: error message string
  */
-export async function submitQuestion(question, { runId, signal } = {}) {
+export async function submitQuestion(
+  question,
+  { runId, signal, clarification, conversationId } = {}
+) {
   try {
     const res = await fetch('/answer', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify(runId ? { question, run_id: runId } : { question }),
+      body: JSON.stringify({
+        question,
+        ...(runId ? { run_id: runId } : {}),
+        ...(clarification ? { clarification } : {}),
+        ...(conversationId ? { conversation_id: conversationId } : {}),
+      }),
       signal,
     });
 
@@ -144,7 +152,7 @@ export async function submitQuestion(question, { runId, signal } = {}) {
  */
 export async function answerStream(
   question,
-  { onProgress, onResult, onError, runId, signal } = {}
+  { onProgress, onResult, onError, runId, signal, clarification, conversationId } = {}
 ) {
   let res;
   try {
@@ -153,7 +161,12 @@ export async function answerStream(
       headers: {
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify(runId ? { question, run_id: runId } : { question }),
+      body: JSON.stringify({
+        question,
+        ...(runId ? { run_id: runId } : {}),
+        ...(clarification ? { clarification } : {}),
+        ...(conversationId ? { conversation_id: conversationId } : {}),
+      }),
       signal,
     });
   } catch (err) {

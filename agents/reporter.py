@@ -25,6 +25,7 @@ import math
 from typing import Any
 
 from agents.replies import ReplyInvalid, extract_json, repair_instruction
+from core.confidence import assess
 from core.config import Settings
 from core.context import read_artifact
 from core.orchestrator import AgentFn
@@ -39,7 +40,6 @@ _FINDINGS_MAX = 10
 _CLAIM_LIMIT = 600
 _TEXT_LIMIT = 300
 _MAX_NUMBERS = 12
-_CONFIDENCE = ("low", "medium", "high")
 _REPORTER_MAX_TOKENS = 3_500
 
 _SYSTEM = """You are the reporter of an AI data analyst.
@@ -66,11 +66,8 @@ Rules that are checked in code, not trusted:
   by that finding's `evidence_query_ids`. Query previews, SQL output, and numbers
   from other findings are not allowed substitutes. If no approved value supports a
   number, omit that number key and describe the limitation instead.
-- confidence is "high" only when the investigation's stop reason is exactly
-  "model_finished" and the plan said the question is answerable. If the stop reason
-  is anything else (e.g., "query_budget", "max_turns"), use "medium" or "low".
-  It must be "low" when the plan said the schema cannot answer the question, or
-  when the investigation produced no findings. Otherwise "medium".
+- Do not include a confidence field. Confidence is computed from the evidence in
+  code, so a self-assessment would be ignored.
 - Every limitation must be specific to this answer: a partial period, a metric
   definition, a missing table, or correlation mistaken for cause. "Results may vary"
   is not a limitation.
@@ -170,7 +167,6 @@ def make_reporter(client: LLMClient) -> AgentFn:
             repair_instruction_text = repair_instruction(
                 exc.problems,
                 validator="answer validator",
-                allowed_values="confidence: 'low', 'medium', or 'high'",
             )
             repair = [
                 Message(role="user", content=context),
@@ -249,6 +245,16 @@ def parse_final_answer(
     by_query = _numbers_by_query(evidence)
     findings = _findings(payload.get("findings"), citable, by_query, problems)
 
+    evidence_findings = evidence.get("findings")
+    evidence_count = (
+        len(evidence_findings) if isinstance(evidence_findings, list) else 0
+    )
+    if evidence_count > 0 and not findings:
+        problems.append(
+            f"the investigation produced {evidence_count} finding(s), so the answer "
+            "must present at least one of them with its query ids"
+        )
+
     assumptions = _strings(payload.get("assumptions"), "assumptions", problems)
     limitations = _strings(payload.get("limitations"), "limitations", problems)
     if not limitations:
@@ -256,18 +262,21 @@ def parse_final_answer(
             "limitations must name at least one specific limitation of this answer"
         )
 
-    confidence = _confidence(payload.get("confidence"), problems)
-    _check_confidence(confidence, evidence, plan, findings, problems)
-
     if problems:
         raise AnswerInvalid(problems)
+
+    # Confidence is a property of the evidence, not of the model's mood. Any
+    # `confidence` the model supplied is deliberately ignored.
+    assessment = assess(plan, evidence)
     return FinalAnswer(
         headline=headline,
         answer=prose,
         findings=tuple(findings),
         assumptions=tuple(assumptions),
         limitations=tuple(limitations),
-        confidence=confidence,
+        confidence=assessment.level,
+        confidence_score=assessment.score,
+        confidence_reasons=assessment.reasons,
     )
 
 
@@ -434,40 +443,6 @@ def _same_number(left: float, right: float) -> bool:
     return f"{abs(left):.9g}" == f"{abs(right):.9g}"
 
 
-def _check_confidence(
-    confidence: str,
-    evidence: dict[str, Any],
-    plan: dict[str, Any],
-    findings: list[AnswerFinding],
-    problems: list[str],
-) -> None:
-    if confidence not in _CONFIDENCE:
-        return  # unreachable now: _confidence only returns a known level
-    stop_reason = evidence.get("stop_reason")
-    evidence_findings = evidence.get("findings")
-    count = len(evidence_findings) if isinstance(evidence_findings, list) else 0
-
-    if stop_reason and stop_reason != "model_finished" and confidence == "high":
-        problems.append(
-            f"confidence 'high' is not supported: the investigation stopped with "
-            f"{stop_reason}. Use 'medium' or 'low' instead."
-        )
-    if plan.get("answerable") is False and confidence != "low":
-        problems.append(
-            "confidence must be 'low': the plan reports that this schema cannot "
-            "answer the question"
-        )
-    if count == 0 and confidence != "low":
-        problems.append(
-            "confidence must be 'low': the investigation returned no findings"
-        )
-    if count > 0 and not findings:
-        problems.append(
-            f"the investigation produced {count} finding(s), so the answer must "
-            "present at least one of them with its query ids"
-        )
-
-
 def _headline(value: Any, problems: list[str]) -> str:
     if not isinstance(value, str) or not value.strip():
         problems.append("headline must be a non-empty string")
@@ -515,21 +490,6 @@ def _strings(value: Any, field: str, problems: list[str]) -> list[str]:
     return items
 
 
-def _confidence(value: Any, problems: list[str]) -> str:
-    """Parse the confidence field, defaulting safely.
-
-    A missing or unrecognised confidence is not worth a repair turn: "medium" is
-    the conservative default the system already falls back to, and the semantic
-    check in `_check_confidence` still rejects it when the evidence demands
-    "low". Only a value that parses to one of the three levels is trusted.
-    """
-    if isinstance(value, str):
-        words = value.strip().lower().split()
-        if words and words[0] in _CONFIDENCE:
-            return words[0]
-    return "medium"
-
-
 # --------------------------------------------------------------------------
 # Rendering
 # --------------------------------------------------------------------------
@@ -537,7 +497,12 @@ def _confidence(value: Any, problems: list[str]) -> str:
 
 def render_answer(answer: FinalAnswer) -> str:
     """The answer artifact: what a reader sees, and what the CLI prints."""
-    lines = [answer.headline, f"confidence: {answer.confidence}", "", answer.answer]
+    lines = [
+        answer.headline,
+        f"confidence: {answer.confidence} ({answer.confidence_score}/100)",
+    ]
+    lines.extend(f"  - {reason}" for reason in answer.confidence_reasons)
+    lines += ["", answer.answer]
 
     if answer.findings:
         lines += ["", f"findings: {len(answer.findings)}"]

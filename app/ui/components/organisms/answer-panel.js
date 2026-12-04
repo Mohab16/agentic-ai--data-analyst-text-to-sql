@@ -193,18 +193,31 @@ const CONFIDENCE_LABELS = {
   high: 'High',
 };
 
-function updateConfidenceBadge(confidence, badgeElement) {
+function updateConfidenceBadge(confidence, badgeElement, assessment = {}) {
   const value = CONFIDENCE_LEVELS.includes(confidence) ? confidence : 'none';
+  const score = assessment.score;
+  const reasons = Array.isArray(assessment.reasons) ? assessment.reasons : [];
 
   if (badgeElement) {
     badgeElement.className = 'wb-confidence';
     badgeElement.dataset.confidence = value;
-    badgeElement.setAttribute(
-      'title',
-      value === 'none'
-        ? "Confidence is based on the investigation's stop reason and findings."
-        : `Confidence: ${value}. Based on the investigation's stop reason and findings.`
-    );
+    if (value !== 'none' && typeof score === 'number') {
+      badgeElement.dataset.score = String(score);
+    } else {
+      delete badgeElement.dataset.score;
+    }
+
+    const lines = [];
+    if (value === 'none') {
+      lines.push(
+        "Confidence is computed from the evidence after the investigation runs."
+      );
+    } else {
+      const scoreText = typeof score === 'number' ? ` (${score}/100)` : '';
+      lines.push(`Confidence: ${value}${scoreText}, computed from the evidence.`);
+      reasons.forEach((reason) => lines.push(`- ${reason}`));
+    }
+    badgeElement.setAttribute('title', lines.join('\n'));
   }
 }
 
@@ -214,10 +227,14 @@ function updateConfidenceBadge(confidence, badgeElement) {
  * @param {string} confidence - 'none' | 'low' | 'medium' | 'high'
  * @param {HTMLElement} textElement - The confidence text DOM element
  */
-function setConfidenceText(confidence, textElement) {
-  if (textElement) {
-    textElement.textContent = CONFIDENCE_LABELS[confidence] || CONFIDENCE_LABELS.none;
-  }
+function setConfidenceText(confidence, textElement, score) {
+  if (!textElement) return;
+  const label = CONFIDENCE_LABELS[confidence] || CONFIDENCE_LABELS.none;
+  const showScore =
+    confidence !== 'none' &&
+    CONFIDENCE_LEVELS.includes(confidence) &&
+    typeof score === 'number';
+  textElement.textContent = showScore ? `${label} · ${score}` : label;
 }
 
 /**

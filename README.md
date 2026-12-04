@@ -190,6 +190,13 @@ is a bounded tool loop over three tools and nothing else.
 | `inspect_schema` | one table's columns, value domains, sample rows | nothing |
 | `get_query_error_details` | driver message, failing SQL, columns of referenced tables | nothing |
 
+The investigator is told which SQL dialect it is writing: the schema digest header
+names it (`dialect: sqlite` or `dialect: postgres`) with one line of that dialect's
+syntax, the `execute_sql` tool description names it, and the instruction says to use
+only that engine's functions and casts. A model that would reach for another
+engine's date function is corrected before its first statement, not after a failed
+one.
+
 The loop ends in one of three ways and the report says which (`stop_reason`): the
 model stops calling tools (`model_finished`), it spends `MAX_TOOL_TURNS` turns
 (`turn_budget`), or it exhausts a query budget (`query_budget`). The last two still
@@ -223,6 +230,150 @@ the SQL itself lives in the artifact, because agents do not write traces by desi
 
 ---
 
+## Governed metrics
+
+`metrics/catalog.json` defines the metrics the analyst must reuse. Each entry has
+an `id`, a `label`, the canonical `definition` (formula and filters), the `tables`
+and `table.column` references it reads, aliases, an owner, and a version.
+
+The planner receives a compact digest as the `metrics` context artifact and is
+told to copy the matching definition verbatim into `metric_definition`, starting
+with its id (e.g. `gross_revenue: SUM(order_items.line_total)...`), instead of
+inventing a competing definition. That is what makes “revenue” mean the same thing
+on every run. The investigator implements the definition in SQL; the guard still
+vets every statement.
+
+```powershell
+python -m app.main --metrics                  # print + validate against the schema
+python -m app.main --metrics --metrics-path other.json
+```
+
+A malformed catalog fails the run with `metrics_invalid:` rather than planning
+without governance. The catalog is part of the answer-cache key, so editing a
+metric invalidates cached answers. `METRICS_PATH` points at another catalog.
+
+---
+
+## Schema retrieval
+
+A small schema is sent whole. Above `SCHEMA_TOP_K` tables (default 12), the
+planner receives only the tables a question can plausibly touch; every other
+table is still named in the digest, so `inspect_schema(table)` can reach it.
+
+Selection is deterministic and auditable:
+
+1. score each table by token overlap between the question and its table and
+   column names (plural-tolerant);
+2. always include the tables the governed metrics read, even past the limit;
+3. add one foreign-key hop so the selected tables stay joinable;
+4. fill the remaining slots by score, then name the omissions in the digest.
+
+`SCHEMA_TOP_K=0` disables retrieval and sends every table. `--show-schema`
+without a question prints the full schema; with a question it prints exactly what
+the planner would receive:
+
+```powershell
+python -m app.main --show-schema "Which product category has the highest return rate?"
+```
+
+Retrieval changes the prompt size, not the set of reachable data: the investigator
+can inspect any named table, and governed-metric tables are never dropped.
+
+---
+
+## Clarification loop
+
+A question that is genuinely ambiguous — no measure, no period, or several
+readings that change the answer — stops after `plan` instead of guessing. The
+planner sets `clarification` to one short question, lists the competing readings
+in `ambiguities`, and leaves `checks` empty. The run ends with
+`status="needs_clarification"`; no SQL runs.
+
+The user's answer is appended to the original question and the workflow re-runs:
+
+```text
+question:      "Show me the numbers."
+clarification: "Gross revenue, last 12 months"
+planner sees:  "Show me the numbers.\n\nClarification: Gross revenue, last 12 months"
+```
+
+```powershell
+python -m app.main "Show me the numbers."                     # prints the question
+python -m app.main --clarify "Gross revenue, last 12 months" "Show me the numbers."
+```
+
+A clarification is not a failure: the CLI prints the plan and the question and
+exits `0`; the HTTP API returns `status: "needs_clarification"` with a `plan` and
+no `answer`. In the UI the question replaces the empty state, the stepper shows
+Plan done with Execute/Answer waiting, and **Continue** resubmits with the answer.
+When one reading is clearly dominant the planner proceeds and records an
+assumption rather than interrupting the user.
+
+---
+
+## Follow-up conversation
+
+A run answers one question; a conversation is a thread of runs. The server returns
+a `conversation_id`; the client sends it back with the next question. The planner
+then receives a compact `history` artifact: the prior question, the metric and
+timeframe it resolved to, the answer headline, its confidence, and the top finding
+claims — never the full prior evidence.
+
+```text
+Turn 1: "How many orders were placed in November 2026?"
+Turn 2: "And in October?"        -> same metric, October 2026
+```
+
+Ids are validated before they become file names, and a thread lives under
+`traces/conversations/<id>.json`. The most recent six turns (bounded to 1,800
+characters) reach the planner; a first turn has no history artifact. The answer
+cache key includes the history, so the same question in two different threads is
+not one cache entry. Only the planner reads the history: the reporter still checks
+every number against the current investigation, so a prior turn's figure cannot
+leak into the new answer.
+
+```powershell
+python -m app.main --conversation demo "How many orders in November 2026?"
+python -m app.main --conversation demo "And in October?"
+```
+
+The UI shows the thread under the composer after the first answer, with
+**New conversation** to start a fresh thread.
+
+---
+
+## Calibrated confidence
+
+Confidence is not a field the model fills in; it is computed from the run after
+the investigation, in `core/confidence.py`. The reporter is told to omit it, and
+any value the model still supplies is ignored. The same evidence always yields the
+same score, and every point is explained.
+
+The score starts at 45 and moves with signals a reader can audit:
+
+| Signal | Effect |
+| --- | --- |
+| each finding, up to three | +8 |
+| each successful query, up to three | +3 |
+| investigator stopped with `model_finished` | +15 |
+| findings cover every planned check | +5 |
+| each failed query attempt | −5 (max −15) |
+| each truncated result | −3 (max −6) |
+| stop reason `turn_budget` / `query_budget` / `token_budget` | −10 / −12 / −14 |
+
+The score is clamped to 0–100, then bucketed: `high` ≥ 80, `medium` ≥ 45, `low`
+otherwise. Hard ceilings keep three conditions out of `high`: an unanswerable plan
+and a run with no findings are capped at 20, a run that hit a budget (or stopped
+for another reason) at 79, and a run with no successful query at 25.
+
+The answer carries `confidence`, `confidence_score`, and `confidence_reasons`. The
+UI badge shows the level and the score (`High · 98`) and its tooltip lists the
+reasons; the trace artifact shows the score too. The live eval groups cases by
+computed level and prints the pass rate and mean score per level, so a level that
+stops predicting correctness is visible.
+
+---
+
 ## Answer cache
 
 Identical questions against an unchanged database and model reuse a finished run.
@@ -247,10 +398,10 @@ Swagger UI at `/docs`):
 | Method | Path | Body | Returns |
 | --- | --- | --- | --- |
 | `GET` | `/health` | — | `{"status": "ok", "version": "0.1.0"}` |
-| `POST` | `/answer` | `{"question": "...", "run_id": "..."}` | plan + investigation + prose answer |
-| `POST` | `/plan` | `{"question": "..."}` | validated `InvestigationPlan` only |
-| `POST` | `/investigate` | `{"question": "..."}` | `InvestigationReport` (queries + findings) |
-| `POST` | `/answer/stream` | `{"question": "...", "run_id": "..."}` | SSE: one `progress` event per finished step, then the answer |
+| `POST` | `/answer` | `{"question": "...", "run_id": "...", "clarification": "...", "conversation_id": "..."}` | plan + investigation + prose answer, or `status: "needs_clarification"` |
+| `POST` | `/plan` | `{"question": "...", "clarification": "...", "conversation_id": "..."}` | validated `InvestigationPlan` only |
+| `POST` | `/investigate` | `{"question": "...", "clarification": "...", "conversation_id": "..."}` | `InvestigationReport` (queries + findings) |
+| `POST` | `/answer/stream` | `{"question": "...", "run_id": "...", "clarification": "...", "conversation_id": "..."}` | SSE: one `progress` event per finished step, then the answer |
 | `POST` | `/runs/{run_id}/cancel` | — | ask an in-flight run to stop at its next safe boundary |
 | `GET` | `/traces` | — | list of stored runs (newest first) |
 | `GET` | `/traces/{task_id}` | — | the step events for one run |
@@ -275,6 +426,25 @@ around each model call, returning a `wall_clock:` error instead of running on.
 
 ---
 
+## Export
+
+The UI exports what is on screen, with no third-party libraries:
+
+| From | Format |
+| --- | --- |
+| Answer footer | **Markdown** (`.md`): headline, prose, confidence and its reasons, findings with numbers and sources, plan, SQL, assumptions, limitations |
+| Answer footer | **PDF**: opens a print-styled page; save it with **Print / Save as PDF** |
+| SQL query card | **CSV**: that query's sampled result rows |
+| Evidence chart | **Bar / Line**: switch the chart type (the data's implied type is the default) |
+| Evidence chart | **PNG**: the inline SVG rasterized on a canvas at 2× |
+
+Exports are built from the same payload the panels render, so what is exported is
+what was shown. The PDF is a print view rather than a generated file, which keeps
+the build free of a PDF library while still producing a real PDF through the
+browser.
+
+---
+
 ## Live evaluation
 
 The golden tests use a scripted model; they prove the pipeline is consistent, not
@@ -292,7 +462,8 @@ Each case pins a mock fixture (seed, months, reference date) so the data does no
 move with the calendar, and the answer cache is disabled so every case is a real
 run. Checks are deterministic — expected numbers within a tolerance, required
 entities, findings, and answerability — never an LLM judge. The report gives pass
-rate, tokens, and latency, and the process exits `9` when a case fails, so it can
+rate, tokens, and latency, plus a calibration table (pass rate and mean score per
+computed confidence level), and the process exits `9` when a case fails, so it can
 gate CI.
 
 ---
@@ -328,6 +499,9 @@ python -m app.main --plan --json "Why did our revenue drop this month?"
 python -m app.main "Why did our revenue drop this month?"
 python -m app.main --json "Why did our revenue drop this month?"
 
+# Answer a clarifying question from a previous run, then continue.
+python -m app.main --clarify "Gross revenue, last 12 months" "Show me the numbers."
+
 # Plan + investigate, without the final answer prose.
 python -m app.main --investigate "Which region is underperforming?"
 
@@ -335,9 +509,15 @@ python -m app.main --investigate "Which region is underperforming?"
 python -m app.main --eval
 python -m app.main --eval --eval-limit 2 --eval-repeat 2
 
+# Inspect the governed metrics catalog (validated against the schema).
+python -m app.main --metrics
+
 # Inspect the mock warehouse.
 python -m app.main --show-schema
 python -m app.main --inspect-table orders
+
+# Preview the schema retrieval a question would get (honours SCHEMA_TOP_K).
+python -m app.main --show-schema "Which product category has the highest return rate?"
 
 # Run one statement exactly as the agent will: guarded, capped, timed.
 python -m app.main --query "SELECT COUNT(*) AS n FROM orders"
@@ -378,6 +558,11 @@ app/ui/                 the web app (ES modules + CSS, no build step)
   utils/                dom, toast, inline-SVG charts
 wire.py                 composition root: database, model client, agent map
 core/types.py           all contracts + JSON serialization
+core/cache.py           the answer cache: keying, TTL, atomic entries
+core/confidence.py      confidence computed from the evidence, not chosen
+core/conversation.py    multi-turn threads: validation, history digest, store
+core/control.py         cooperative cancellation and the wall-clock deadline
+core/metrics.py         governed metrics: load, validate, planner digest
 core/config.py          Settings: one validated object per process
 core/context.py         build_context(step, artifacts, budget) with truncation
 core/orchestrator.py    the step loop: validate, dispatch, budget, trace, state
@@ -389,6 +574,7 @@ db/postgres_source.py   PostgreSQL adapter (opt-in via DATABASE_BACKEND=postgres
 db/guard.py             SQL validation: proof that one statement is read-only
 db/factory.py           backend selection
 tools/schema.py         schema digest + inspect_schema tool
+tools/retrieval.py      schema retrieval: rank tables, pin metrics, expand joins
 tools/sql.py            execute_sql + get_query_error_details + rendering
 tools/registry.py       tool dispatch: specs, arguments, budgets, evidence records
 agents/replies.py       reading a JSON reply + the wording of the one repair turn
@@ -397,7 +583,10 @@ agents/investigator.py  bounded tool loop -> InvestigationReport, claims cite qu
 agents/reporter.py      report -> final answer, citations and numbers checked
 llm/base.py             request/response shapes, typed failures, the client protocol
 llm/openai_client.py    the only provider-specific file: chat completions + retries
+llm/gated.py            cancels a run at the next model-call boundary
 llm/structured_client.py  adapts tool requests for models without tool calling
+metrics/catalog.json    canonical metric definitions the planner must reuse
+evals/                  live evaluation: dataset, runner, deterministic checks
 tests/                  unit tests, bypass corpus, story assertions, import guard
 docs/screenshots/       UI screenshots used by this README
 ```

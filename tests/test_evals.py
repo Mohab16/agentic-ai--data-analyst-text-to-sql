@@ -30,6 +30,7 @@ def make_outcome(
     investigation_findings: list[dict] | None = None,
     answer_findings: list[dict] | None = None,
     confidence: str = "medium",
+    confidence_score: int = 0,
     limitations: tuple[str, ...] = ("only two months of data",),
     numbers: dict[str, float] | None = None,
     headline: str = "Orders rose to 274 in November 2026.",
@@ -61,6 +62,7 @@ def make_outcome(
             "findings": answer_findings,
             "limitations": list(limitations),
             "confidence": confidence,
+            "confidence_score": confidence_score,
         },
     )
     return RunOutcome(
@@ -237,6 +239,58 @@ def test_the_suite_aggregates_results(settings: Settings) -> None:
     assert suite.pass_rate == 0.5
 
 
+def test_calibration_groups_runs_by_computed_confidence(
+    settings: Settings,
+) -> None:
+    def runner(_settings: Settings, question: str) -> RunOutcome:
+        if question == "high-pass":
+            return make_outcome(
+                numbers={"orders": 274}, confidence="high", confidence_score=90
+            )
+        if question == "high-fail":
+            return make_outcome(
+                numbers={"orders": 1}, confidence="high", confidence_score=85
+            )
+        return make_outcome(
+            numbers={"orders": 274}, confidence="low", confidence_score=20
+        )
+
+    suite = run_suite(
+        settings,
+        [
+            case(id="high-pass", question="high-pass"),
+            case(id="high-fail", question="high-fail"),
+            case(id="low-pass", question="low-pass"),
+        ],
+        runner=runner,
+    )
+
+    rows = {row["level"]: row for row in suite.calibration}
+    assert rows["high"]["runs"] == 2
+    assert rows["high"]["passed"] == 1
+    assert rows["high"]["pass_rate"] == 0.5
+    assert rows["high"]["mean_score"] == 87.5
+    assert rows["low"]["runs"] == 1
+    assert rows["low"]["passed"] == 1
+    assert rows["low"]["mean_score"] == 20
+
+
+def test_render_calibration_shows_each_level(settings: Settings) -> None:
+    from evals.harness import render_calibration
+
+    suite = run_suite(
+        settings,
+        [case()],
+        runner=lambda _s, _q: make_outcome(
+            numbers={"orders": 274}, confidence="high", confidence_score=90
+        ),
+    )
+    text = render_calibration(suite)
+    assert "Calibration" in text
+    assert "high" in text
+    assert "90" in text
+
+
 def test_repeat_runs_each_case(settings: Settings) -> None:
     calls = {"n": 0}
 
@@ -305,3 +359,4 @@ def test_json_report_has_a_summary(settings: Settings) -> None:
     payload = json.loads(render_json(suite))
     assert payload["summary"]["passed"] == 1
     assert payload["results"][0]["passed"] is True
+    assert payload["calibration"][0]["level"] == "medium"

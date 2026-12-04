@@ -88,6 +88,9 @@ class CaseResult:
     duration_s: float
     cached: bool
     error: str | None = None
+    # Computed by core.confidence from the evidence, not chosen by the model.
+    confidence: str = ""
+    confidence_score: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -109,6 +112,8 @@ class CaseResult:
             "duration_s": round(self.duration_s, 2),
             "cached": self.cached,
             "error": self.error,
+            "confidence": self.confidence,
+            "confidence_score": self.confidence_score,
         }
 
 
@@ -142,6 +147,38 @@ class SuiteResult:
     def duration_s(self) -> float:
         return sum(r.duration_s for r in self.results)
 
+    @property
+    def calibration(self) -> list[dict[str, Any]]:
+        """Pass rate and mean score per computed confidence level.
+
+        This is what "calibrated" means here: a level is only useful if the runs
+        it labels as high pass more often than the ones it labels low. The
+        harness reports both so a drift in either direction is visible.
+        """
+        order = {"high": 0, "medium": 1, "low": 2}
+        buckets: dict[str, list[CaseResult]] = {}
+        for result in self.results:
+            buckets.setdefault(result.confidence or "unscored", []).append(result)
+
+        rows: list[dict[str, Any]] = []
+        for level, group in sorted(
+            buckets.items(), key=lambda item: order.get(item[0], 99)
+        ):
+            passed = sum(1 for result in group if result.passed)
+            scores = [r.confidence_score for r in group if r.confidence_score]
+            rows.append(
+                {
+                    "level": level,
+                    "runs": len(group),
+                    "passed": passed,
+                    "pass_rate": round(passed / len(group), 4),
+                    "mean_score": (
+                        round(sum(scores) / len(scores), 1) if scores else None
+                    ),
+                }
+            )
+        return rows
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "model": self.model,
@@ -154,6 +191,7 @@ class SuiteResult:
                 "tokens_out": self.tokens_out,
                 "duration_s": round(self.duration_s, 2),
             },
+            "calibration": self.calibration,
             "results": [r.to_dict() for r in self.results],
         }
 
@@ -458,6 +496,8 @@ def _result(
         duration_s=duration_s,
         cached=outcome.cached,
         error=outcome.state.error,
+        confidence=str(answer.get("confidence") or ""),
+        confidence_score=int(answer.get("confidence_score") or 0),
     )
 
 
@@ -538,7 +578,25 @@ def render_console(suite: SuiteResult) -> str:
     lines.append("")
     lines.extend(format_result(result) for result in suite.results)
     lines.append("")
+    lines.append(render_calibration(suite))
+    lines.append("")
     lines.append(render_summary(suite))
+    return "\n".join(lines)
+
+
+def render_calibration(suite: SuiteResult) -> str:
+    """One line per confidence level: runs, passes, pass rate, mean score."""
+    rows = suite.calibration
+    if not rows:
+        return "Calibration: no scored runs."
+    lines = ["Calibration (computed confidence vs checked outcomes):"]
+    for row in rows:
+        mean = "-" if row["mean_score"] is None else f"{row['mean_score']:.0f}"
+        lines.append(
+            f"  {row['level']:<8} {row['runs']:>2} run(s)  "
+            f"{row['passed']:>2} passed  {row['pass_rate'] * 100:>5.1f}%  "
+            f"mean score {mean}"
+        )
     return "\n".join(lines)
 
 

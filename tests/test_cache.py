@@ -63,6 +63,16 @@ def test_the_key_covers_schema_model_and_step_set(settings: Settings) -> None:
     assert base != cache_key(replace(settings, llm_model="other"), "q", ("plan",), "schema")
 
 
+def test_the_key_covers_the_metrics_catalog(settings: Settings) -> None:
+    base = cache_key(settings, "q", ("plan",), "schema", "metrics-a")
+    assert base != cache_key(settings, "q", ("plan",), "schema", "metrics-b")
+
+
+def test_the_key_covers_the_conversation_history(settings: Settings) -> None:
+    base = cache_key(settings, "q", ("plan",), "schema", "metrics", "history-a")
+    assert base != cache_key(settings, "q", ("plan",), "schema", "metrics", "history-b")
+
+
 # ---------------------------------------------------------------------------
 # Round-trip and expiry
 # ---------------------------------------------------------------------------

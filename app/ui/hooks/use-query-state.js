@@ -11,6 +11,8 @@ const initialState = {
   traces: [],                      // Cached traces from /traces API
   isLoadingTraces: false,          // Loading state for traces API
   error: null,                     // Error message from API
+  conversationId: null,            // Server id of the multi-turn thread
+  turns: [],                       // Answered turns in the thread, oldest first
 };
 
 // State variable
@@ -86,4 +88,23 @@ function update(stateDelta) {
   notify();
 }
 
-export { getState, subscribe, setQuestion, setTraces, setLoadingTraces, setError, clearError, resetQuestion, resetTraces, update };
+// Remember the server-assigned thread this answer belongs to.
+function setConversation(conversationId) {
+  if (!conversationId) return;
+  state = { ...state, conversationId };
+  notify();
+}
+
+// Add one answered turn to the visible thread.
+function appendTurn(turn) {
+  state = { ...state, turns: [...state.turns, turn] };
+  notify();
+}
+
+// Forget the thread so the next question starts a new one.
+function resetConversation() {
+  state = { ...state, conversationId: null, turns: [] };
+  notify();
+}
+
+export { getState, subscribe, setQuestion, setTraces, setLoadingTraces, setError, clearError, resetQuestion, resetTraces, update, setConversation, appendTurn, resetConversation };

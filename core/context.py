@@ -48,12 +48,12 @@ def build_context(
         # Apply evidence limits from settings to reduce token usage
         limit = settings.evidence_limits.get(artifact_id, 6)
         if limit > 0 and artifact.data:
-            parts.append(
-                f"[artifact: {artifact_id}]\n"
-                f"{render_artifact_limited(artifact, limit, artifact_id)}"
-            )
+            body = render_artifact_limited(artifact, limit, artifact_id)
         else:
-            parts.append(f"[artifact: {artifact_id}]\n{render_artifact(artifact)}")
+            body = render_artifact(artifact)
+        # An empty artifact (e.g. no metrics catalog configured) adds no signal.
+        if body.strip():
+            parts.append(f"[artifact: {artifact_id}]\n{body}")
     return truncate("\n\n".join(parts), budget)
 
 

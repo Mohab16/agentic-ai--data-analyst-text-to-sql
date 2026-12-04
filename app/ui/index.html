@@ -142,6 +142,17 @@
                         </div>
                         <span class="wb-char-count" id="question-count">0 / 200</span>
                     </div>
+
+                    <div class="wb-thread" id="conversation-thread" style="display:none;">
+                        <div class="wb-thread-head">
+                            <span class="wb-thread-label">
+                                <svg class="icon icon-sm" aria-hidden="true"><use href="#i-timeline"></use></svg>
+                                Conversation
+                            </span>
+                            <button class="btn btn-ghost btn-sm" type="button" id="new-conversation-btn">New conversation</button>
+                        </div>
+                        <ol class="wb-thread-list" id="conversation-thread-list"></ol>
+                    </div>
                 </div>
 
                 <section class="wb-progress-card" aria-label="Investigation progress">
@@ -228,6 +239,20 @@
                         </header>
 
                         <article class="wb-answer-content" id="answer-content">
+                            <div class="wb-clarify" id="clarify-card" style="display:none;" role="region" aria-live="polite" aria-label="Clarification needed">
+                                <span class="wb-clarify-eyebrow">One quick question</span>
+                                <h3 class="wb-clarify-question" id="clarify-question"></h3>
+                                <ul class="wb-clarify-ambiguities" id="clarify-ambiguities" style="display:none;"></ul>
+                                <form class="wb-clarify-form" id="clarify-form">
+                                    <label for="clarify-input" class="visually-hidden">Your answer</label>
+                                    <input type="text" id="clarify-input" class="input wb-clarify-input" maxlength="500" placeholder="Answer the question, then continue" autocomplete="off">
+                                    <button type="submit" class="btn btn-primary wb-clarify-btn" id="clarify-submit">
+                                        <span class="btn-text">Continue</span>
+                                    </button>
+                                </form>
+                                <p class="wb-clarify-hint">The analyst re-plans with your answer. No SQL has run yet.</p>
+                            </div>
+
                             <div class="wb-empty-state" id="empty-state">
                                 <span class="wb-empty-icon-wrap">
                                     <svg class="icon icon-lg" aria-hidden="true"><use href="#i-sparkles"></use></svg>
@@ -263,10 +288,14 @@
                                 <span id="run-tokens" class="tabular">0 tokens</span>
                                 <span id="run-cached" class="wb-cached-tag" style="display:none;">Cached</span>
                             </div>
-                            <button class="btn btn-secondary btn-sm" id="inspect-trace-btn" type="button" style="display:none;">
-                                <svg class="icon icon-sm" aria-hidden="true"><use href="#i-timeline"></use></svg>
-                                View trace
-                            </button>
+                            <div class="wb-answer-actions">
+                                <button class="btn btn-secondary btn-sm" id="export-md-btn" type="button" title="Download the answer as Markdown">Markdown</button>
+                                <button class="btn btn-secondary btn-sm" id="export-pdf-btn" type="button" title="Print or save the answer as PDF">PDF</button>
+                                <button class="btn btn-secondary btn-sm" id="inspect-trace-btn" type="button" style="display:none;">
+                                    <svg class="icon icon-sm" aria-hidden="true"><use href="#i-timeline"></use></svg>
+                                    View trace
+                                </button>
+                            </div>
                         </footer>
                     </aside>
 

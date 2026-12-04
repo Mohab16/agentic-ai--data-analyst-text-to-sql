@@ -25,7 +25,7 @@ from core.trace import Redactor
 from core.types import AgentResult, TaskState
 
 # Bump when prompts, the workflow, or the artifact shape change.
-_CACHE_VERSION = 1
+_CACHE_VERSION = 2
 _CACHED_ARTIFACTS = ("plan", "investigate", "answer")
 
 
@@ -57,6 +57,8 @@ def cache_key(
     question: str,
     step_ids: tuple[str, ...],
     schema_text: str,
+    metrics_text: str = "",
+    history_text: str = "",
 ) -> str:
     """A stable identity for "this question against this database and model"."""
     normalized = " ".join(question.split()).lower()
@@ -68,6 +70,8 @@ def cache_key(
             f"data={_data_anchor(settings)}",
             f"steps={','.join(step_ids)}",
             f"schema={sha256(schema_text.encode('utf-8')).hexdigest()}",
+            f"metrics={sha256(metrics_text.encode('utf-8')).hexdigest()}",
+            f"history={sha256(history_text.encode('utf-8')).hexdigest()}",
             f"question={normalized}",
         )
     )
