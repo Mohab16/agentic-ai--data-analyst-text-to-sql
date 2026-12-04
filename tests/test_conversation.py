@@ -172,6 +172,39 @@ def test_clear_removes_the_conversation(tmp_path: Path) -> None:
     assert store.load("conv_a").turns == ()
 
 
+def test_exists_reflects_the_file(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path / "conversations")
+    assert store.exists("conv_x") is False
+    store.append("conv_x", turn(1))
+    assert store.exists("conv_x") is True
+    assert store.exists("../escape") is False
+
+
+def test_list_summarizes_each_conversation(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path / "conversations")
+    store.append("conv_a", turn(1))
+    store.append("conv_a", turn(2))
+    store.append("conv_b", turn(3, question="only question"))
+
+    items = {item.id: item for item in store.list()}
+    assert set(items) == {"conv_a", "conv_b"}
+    assert items["conv_a"].turns == 2
+    assert items["conv_a"].last_question == "question 2"
+    assert items["conv_a"].last_headline == "headline 2"
+    assert items["conv_b"].turns == 1
+    assert items["conv_b"].last_question == "only question"
+
+
+def test_list_of_a_missing_directory_is_empty(tmp_path: Path) -> None:
+    assert ConversationStore(tmp_path / "nope").list() == ()
+
+
+def test_a_stored_answer_survives_the_round_trip(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path / "conversations")
+    store.append("conv_a", turn(1, answer="The answer prose."))
+    assert store.load("conv_a").turns[0].answer == "The answer prose."
+
+
 # --------------------------------------------------------------------------
 # End to end through wire
 # --------------------------------------------------------------------------

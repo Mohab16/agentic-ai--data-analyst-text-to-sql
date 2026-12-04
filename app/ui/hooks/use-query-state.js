@@ -12,7 +12,8 @@ const initialState = {
   isLoadingTraces: false,          // Loading state for traces API
   error: null,                     // Error message from API
   conversationId: null,            // Server id of the multi-turn thread
-  turns: [],                       // Answered turns in the thread, oldest first
+  turns: [],                       // Answered turns, oldest first: { question, data }
+  activeTurn: -1,                  // Which turn's answer the panel is showing
 };
 
 // State variable
@@ -95,16 +96,25 @@ function setConversation(conversationId) {
   notify();
 }
 
-// Add one answered turn to the visible thread.
+// Add one answered turn to the visible thread; it becomes the one on screen.
 function appendTurn(turn) {
-  state = { ...state, turns: [...state.turns, turn] };
+  const turns = [...state.turns, turn];
+  state = { ...state, turns, activeTurn: turns.length - 1 };
+  notify();
+}
+
+// Show an earlier turn's answer again.
+function setActiveTurn(index) {
+  const clamped = Math.max(0, Math.min(state.turns.length - 1, index));
+  if (clamped === state.activeTurn) return;
+  state = { ...state, activeTurn: clamped };
   notify();
 }
 
 // Forget the thread so the next question starts a new one.
 function resetConversation() {
-  state = { ...state, conversationId: null, turns: [] };
+  state = { ...state, conversationId: null, turns: [], activeTurn: -1 };
   notify();
 }
 
-export { getState, subscribe, setQuestion, setTraces, setLoadingTraces, setError, clearError, resetQuestion, resetTraces, update, setConversation, appendTurn, resetConversation };
+export { getState, subscribe, setQuestion, setTraces, setLoadingTraces, setError, clearError, resetQuestion, resetTraces, update, setConversation, appendTurn, setActiveTurn, resetConversation };

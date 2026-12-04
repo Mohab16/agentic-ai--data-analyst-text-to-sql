@@ -705,8 +705,18 @@ function renderAnswerFromResponse(answerResponse, queryState) {
   renderPlanDetails(plan);
 
   // Render SQL tab (owned by the organism; it fills #sql-list + #sql-count).
+  // Only queries the answer cites get a chart: an intermediate query can be
+  // chartable and still unrelated to the question.
   if (investigation) {
-    renderSqlTab(investigation, scrollToSql);
+    const citedIds = new Set();
+    const collect = (findings) => {
+      (findings || []).forEach((finding) => {
+        (finding.evidence_query_ids || []).forEach((id) => citedIds.add(id));
+      });
+    };
+    collect(investigation.findings);
+    collect(answer && answer.findings);
+    renderSqlTab(investigation, scrollToSql, citedIds);
   }
 
   // Render Checks tab (owned by the organism; it fills #plan-checks-list).

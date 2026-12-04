@@ -49,7 +49,7 @@ function renderResultTable(columns, preview) {
   `;
 }
 
-function renderQueryCard(query) {
+function renderQueryCard(query, cited = false) {
   const isError = query.status === 'error';
   const statusClass = isError ? 'error' : 'ok';
   const statusText = isError ? 'Error' : 'Success';
@@ -58,7 +58,9 @@ function renderQueryCard(query) {
   const columns = Array.isArray(query.columns) ? query.columns : [];
   const hasPreview = typeof query.preview === 'string' && query.preview.trim() !== '';
 
-  const chartType = !isError && hasPreview ? pickChartType(columns, query.preview) : null;
+  // A chart is drawn only for a query the answer cites: an intermediate query
+  // can be chartable and still have nothing to do with the question.
+  const chartType = !isError && hasPreview && cited ? pickChartType(columns, query.preview) : null;
   const chart = chartType ? buildChart(columns, query.preview, chartType) : null;
   const chartHtml = chart
     ? `
@@ -107,10 +109,11 @@ function renderQueryCard(query) {
  * @param {Function} [onScrollToSql] - accepted for API compatibility
  * @returns {string} the rendered HTML
  */
-function renderSqlTab(investigationData, onScrollToSql) {
+function renderSqlTab(investigationData, onScrollToSql, citedIds) {
   const list = $('#sql-list');
   const count = $('#sql-count');
   const queries = investigationData && investigationData.queries ? investigationData.queries : [];
+  const cited = citedIds instanceof Set ? citedIds : new Set(citedIds || []);
   currentQueries = queries;
 
   if (!queries.length) {
@@ -123,7 +126,9 @@ function renderSqlTab(investigationData, onScrollToSql) {
     setText(count, `${queries.length} ${queries.length === 1 ? 'query' : 'queries'}`);
   }
 
-  const html = queries.map(renderQueryCard).join('');
+  const html = queries
+    .map((query) => renderQueryCard(query, cited.has(query.id)))
+    .join('');
   if (list) list.innerHTML = html;
   return html;
 }
@@ -244,8 +249,8 @@ function scrollToSql(queryId) {
 /**
  * Update the SQL tab with new investigation data.
  */
-function updateSqlTab(investigationData, onScrollToSql) {
-  return renderSqlTab(investigationData, onScrollToSql);
+function updateSqlTab(investigationData, onScrollToSql, citedIds) {
+  return renderSqlTab(investigationData, onScrollToSql, citedIds);
 }
 
 export { renderSqlTab, initSqlTab, toggleSqlCard, scrollToSql, updateSqlTab };

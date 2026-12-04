@@ -337,8 +337,17 @@ python -m app.main --conversation demo "How many orders in November 2026?"
 python -m app.main --conversation demo "And in October?"
 ```
 
-The UI shows the thread under the composer after the first answer, with
-**New conversation** to start a fresh thread.
+The UI shows the thread under the composer after the first answer. Only the latest
+answer is on screen; click any earlier question in the thread to bring that turn's
+answer back into the panel. The answer, the SQL tab, **View trace**, and the
+Markdown/PDF exports all follow the turn that is shown. **New conversation** starts
+a fresh thread.
+
+Threads are stored server-side: `GET /conversations` lists them and
+`GET /conversations/{id}` returns the turns, which is how the UI restores the most
+recent conversation on reload. A stored turn keeps the question, metric, timeframe,
+headline, prose, confidence, and finding claims; the full investigation stays in
+the trace, reachable from the turn with **View trace**.
 
 ---
 
@@ -405,6 +414,8 @@ Swagger UI at `/docs`):
 | `POST` | `/runs/{run_id}/cancel` | — | ask an in-flight run to stop at its next safe boundary |
 | `GET` | `/traces` | — | list of stored runs (newest first) |
 | `GET` | `/traces/{task_id}` | — | the step events for one run |
+| `GET` | `/conversations` | — | stored conversations (newest first) |
+| `GET` | `/conversations/{conversation_id}` | — | the turns of one conversation |
 | `GET` | `/ui/` | — | the web application |
 | `GET` | `/` | — | redirect to `/ui/` |
 
@@ -442,6 +453,19 @@ Exports are built from the same payload the panels render, so what is exported i
 what was shown. The PDF is a print view rather than a generated file, which keeps
 the build free of a PDF library while still producing a real PDF through the
 browser.
+
+A chart is drawn only when both hold, so the SQL tab never shows a chart that does
+not mean what it looks like:
+
+- the query is **cited by the answer** (an intermediate query can be chartable and
+  still unrelated to the question), and
+- the shape is unambiguous: exactly one numeric column, one varying label column
+  whose values are unique, and at least two rows. A `period | region | value`
+  result varies in two places and stays a table.
+
+Bars scale to the largest value on the chart, so small-magnitude series (rates,
+shares) stay readable, and values use adaptive precision (`0.0645`, not `0.06`).
+Bars sort by value; a temporal series keeps its order and sorts ascending.
 
 ---
 

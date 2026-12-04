@@ -341,9 +341,11 @@ def _turn_of(question: str, outcome: RunOutcome) -> Turn:
 
     headline = ""
     confidence = ""
+    prose = ""
     if answer is not None and isinstance(answer.data, dict):
         headline = str(answer.data.get("headline") or "")
         confidence = str(answer.data.get("confidence") or "")
+        prose = str(answer.data.get("answer") or "")[:600]
 
     findings: list[str] = []
     if investigation is not None and isinstance(investigation.data, dict):
@@ -358,6 +360,7 @@ def _turn_of(question: str, outcome: RunOutcome) -> Turn:
         metric=metric,
         timeframe=timeframe,
         headline=headline,
+        answer=prose,
         confidence=confidence,
         findings=tuple(findings),
         task_id=outcome.state.task_id,

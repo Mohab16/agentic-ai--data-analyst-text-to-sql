@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 import app.web as web
 import wire
 from core.config import Settings
+from core.conversation import ConversationStore, Turn
 from core.types import TraceEvent, to_dict
 from wire import _ForwardingSink
 
@@ -410,6 +411,71 @@ def test_blocking_answer_returns_the_conversation_id(monkeypatch):
 
     body = client.post("/answer", json={"question": "orders?"}).json()
     assert body["conversation_id"].startswith("conv_")
+
+
+# ---------------------------------------------------------------------------
+# Stored conversations
+# ---------------------------------------------------------------------------
+
+
+def _client_with_trace_dir(monkeypatch, tmp_path) -> TestClient:
+    settings = Settings.from_env(
+        {"TRACE_DIR": str(tmp_path / "traces")}, require_llm=False
+    )
+    monkeypatch.setattr(web, "_get_settings", lambda: settings)
+    return TestClient(web.app), settings
+
+
+def test_listing_conversations(monkeypatch, tmp_path):
+    client, settings = _client_with_trace_dir(monkeypatch, tmp_path)
+    store = ConversationStore.from_settings(settings)
+    store.append(
+        "conv_x",
+        Turn(question="How many orders?", headline="274", answer="274 orders."),
+    )
+
+    body = client.get("/conversations").json()
+    assert [item["conversation_id"] for item in body] == ["conv_x"]
+    assert body[0]["turns"] == 1
+    assert body[0]["last_question"] == "How many orders?"
+    assert body[0]["last_headline"] == "274"
+
+
+def test_fetching_one_conversation(monkeypatch, tmp_path):
+    client, settings = _client_with_trace_dir(monkeypatch, tmp_path)
+    store = ConversationStore.from_settings(settings)
+    store.append(
+        "conv_x",
+        Turn(
+            question="How many orders?",
+            metric="order_count",
+            timeframe="2026-11-01 .. 2026-11-30 (none)",
+            headline="274 orders",
+            answer="274 orders in November.",
+            confidence="high",
+            findings=("274 orders were placed.",),
+            task_id="tsk_v",
+        ),
+    )
+
+    body = client.get("/conversations/conv_x").json()
+    assert body["conversation_id"] == "conv_x"
+    turn = body["turns"][0]
+    assert turn["question"] == "How many orders?"
+    assert turn["answer"] == "274 orders in November."
+    assert turn["confidence"] == "high"
+    assert turn["findings"] == ["274 orders were placed."]
+    assert turn["task_id"] == "tsk_v"
+
+
+def test_an_unknown_conversation_is_404(monkeypatch, tmp_path):
+    client, _settings = _client_with_trace_dir(monkeypatch, tmp_path)
+    assert client.get("/conversations/conv_missing").status_code == 404
+
+
+def test_an_invalid_conversation_id_is_400(monkeypatch, tmp_path):
+    client, _settings = _client_with_trace_dir(monkeypatch, tmp_path)
+    assert client.get("/conversations/bad.id").status_code == 400
 
 
 # ---------------------------------------------------------------------------

@@ -29,7 +29,11 @@ import wire
 import app.trace_utils as trace_utils
 from core.config import Settings
 from core.control import RunControl
-from core.conversation import is_valid_conversation_id, new_conversation_id
+from core.conversation import (
+    ConversationStore,
+    is_valid_conversation_id,
+    new_conversation_id,
+)
 from core.trace import TraceStore
 from core.types import ConfigError, PlanInvalid, TraceEvent, new_task_id, to_dict
 
@@ -100,6 +104,37 @@ class HealthResponse(BaseModel):
 
     status: str
     version: str
+
+
+class ConversationSummaryResponse(BaseModel):
+    """One stored conversation, without its turn bodies."""
+
+    conversation_id: str
+    updated_at: str
+    turns: int
+    last_question: str
+    last_headline: str
+
+
+class ConversationTurnResponse(BaseModel):
+    """One stored turn: enough to re-display an earlier answer."""
+
+    question: str
+    metric: str
+    timeframe: str
+    headline: str
+    answer: str
+    confidence: str
+    findings: list[str]
+    task_id: str
+    at: str
+
+
+class ConversationResponse(BaseModel):
+    """A stored conversation and its turns, oldest first."""
+
+    conversation_id: str
+    turns: list[ConversationTurnResponse]
 
 
 class AnswerResponse(BaseModel):
@@ -242,6 +277,52 @@ async def get_trace(task_id: str):
     if not content:
         raise HTTPException(status_code=404, detail="Trace not found")
     return content
+
+
+@app.get("/conversations", response_model=list[ConversationSummaryResponse])
+async def list_conversations() -> list[ConversationSummaryResponse]:
+    """List stored multi-turn conversations, most recently updated first."""
+    settings = _get_settings()
+    store = ConversationStore.from_settings(settings)
+    return [
+        ConversationSummaryResponse(
+            conversation_id=item.id,
+            updated_at=item.updated_at,
+            turns=item.turns,
+            last_question=item.last_question,
+            last_headline=item.last_headline,
+        )
+        for item in store.list()
+    ]
+
+
+@app.get("/conversations/{conversation_id}", response_model=ConversationResponse)
+async def get_conversation(conversation_id: str) -> ConversationResponse:
+    """One stored conversation: the turns a history view can restore."""
+    settings = _get_settings()
+    if not is_valid_conversation_id(conversation_id):
+        raise HTTPException(status_code=400, detail="invalid conversation id")
+    store = ConversationStore.from_settings(settings)
+    if not store.exists(conversation_id):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    conversation = store.load(conversation_id)
+    return ConversationResponse(
+        conversation_id=conversation.id,
+        turns=[
+            ConversationTurnResponse(
+                question=turn.question,
+                metric=turn.metric,
+                timeframe=turn.timeframe,
+                headline=turn.headline,
+                answer=turn.answer,
+                confidence=turn.confidence,
+                findings=list(turn.findings),
+                task_id=turn.task_id,
+                at=turn.at,
+            )
+            for turn in conversation.turns
+        ],
+    )
 
 
 def _answer_payload(outcome: Any, question: str, settings: Settings) -> dict[str, Any]:

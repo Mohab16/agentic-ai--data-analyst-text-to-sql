@@ -358,5 +358,26 @@
 }
 
 .wb-thread-q {
+  flex: 1;
+  min-width: 0;
+  padding: 2px 6px;
+  margin: -2px -6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
   overflow-wrap: anywhere;
+  cursor: pointer;
+  transition: background var(--transition-fast);
+}
+
+.wb-thread-q:hover,
+.wb-thread-q:focus-visible {
+  background: var(--surface-3);
+}
+
+.wb-thread-item.is-current .wb-thread-q {
+  color: var(--accent);
 }

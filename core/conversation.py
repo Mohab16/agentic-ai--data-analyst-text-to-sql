@@ -35,12 +35,18 @@ _VERSION = 1
 
 @dataclass(frozen=True)
 class Turn:
-    """One answered turn, trimmed to what a follow-up planner needs."""
+    """One answered turn.
+
+    `metric`, `timeframe`, `headline`, and `findings` are what a follow-up
+    planner needs. `answer` is the prose, kept so the UI can re-display an
+    earlier response after a reload; the planner does not read it.
+    """
 
     question: str
     metric: str = ""
     timeframe: str = ""
     headline: str = ""
+    answer: str = ""
     confidence: str = ""
     findings: tuple[str, ...] = ()
     task_id: str = ""
@@ -53,6 +59,17 @@ class Conversation:
 
     id: str
     turns: tuple[Turn, ...] = ()
+
+
+@dataclass(frozen=True)
+class ConversationSummary:
+    """One thread as it appears in a list: no turn bodies, just the shape."""
+
+    id: str
+    updated_at: str
+    turns: int
+    last_question: str
+    last_headline: str
 
 
 def new_conversation_id() -> str:
@@ -177,6 +194,46 @@ class ConversationStore:
         except OSError:
             pass
 
+    def exists(self, conversation_id: str) -> bool:
+        return (
+            is_valid_conversation_id(conversation_id)
+            and self._path(conversation_id).exists()
+        )
+
+    def list(self) -> tuple[ConversationSummary, ...]:
+        """Summaries of every stored conversation, most recently updated first."""
+        if not self._directory.exists():
+            return ()
+        summaries: list[ConversationSummary] = []
+        for path in self._directory.glob("*.json"):
+            identifier = path.stem
+            if not is_valid_conversation_id(identifier):
+                continue
+            try:
+                entry = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(entry, dict) or entry.get("version") != _VERSION:
+                continue
+            raw_turns = entry.get("turns")
+            turns = (
+                [item for item in raw_turns if isinstance(item, dict)]
+                if isinstance(raw_turns, list)
+                else []
+            )
+            last = turns[-1] if turns else {}
+            summaries.append(
+                ConversationSummary(
+                    id=identifier,
+                    updated_at=str(entry.get("updated_at") or ""),
+                    turns=len(turns),
+                    last_question=str(last.get("question") or ""),
+                    last_headline=str(last.get("headline") or ""),
+                )
+            )
+        summaries.sort(key=lambda item: (item.updated_at, item.id), reverse=True)
+        return tuple(summaries)
+
     def _path(self, conversation_id: str) -> Path:
         return self._directory / f"{conversation_id}.json"
 
@@ -187,6 +244,7 @@ def _turn_to(turn: Turn) -> dict[str, Any]:
         "metric": turn.metric,
         "timeframe": turn.timeframe,
         "headline": turn.headline,
+        "answer": turn.answer,
         "confidence": turn.confidence,
         "findings": list(turn.findings),
         "task_id": turn.task_id,
@@ -201,6 +259,7 @@ def _turn_from(data: dict[str, Any]) -> Turn:
         metric=str(data.get("metric") or ""),
         timeframe=str(data.get("timeframe") or ""),
         headline=str(data.get("headline") or ""),
+        answer=str(data.get("answer") or ""),
         confidence=str(data.get("confidence") or ""),
         findings=tuple(str(item) for item in findings) if isinstance(findings, list) else (),
         task_id=str(data.get("task_id") or ""),

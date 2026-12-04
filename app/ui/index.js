@@ -63,9 +63,9 @@ async function handleStop() {
 
 /* eslint-disable no-unused-vars */
 import { subscribe, init as initViewState } from './hooks/use-view-state.js';
-import { subscribe as subscribeQuery, setQuestion, getState as getQueryState, setConversation, appendTurn, resetConversation } from './hooks/use-query-state.js';
+import { subscribe as subscribeQuery, setQuestion, getState as getQueryState, setConversation, appendTurn, setActiveTurn, resetConversation } from './hooks/use-query-state.js';
 import { subscribe as subscribeProgress, setRunning, pause as pauseProgress, finish as finishProgress, reset as resetProgress, completeStep as completeProgressStep, failStep as failProgressStep, getState as getProgressState, STEP_INDEX } from './hooks/use-progress-state.js';
-import { submitQuestion, answerStream, cancelRun, incrementApiInFlight, decrementApiInFlight } from './api/client.js';
+import { submitQuestion, answerStream, cancelRun, incrementApiInFlight, decrementApiInFlight, listConversations, getConversation } from './api/client.js';
 import { initWorkbenchPage, switchView, resetWorkbench, switchWorkbenchTab, switchToTraces, renderAnswerFromResponse, renderClarification, showEmptyState, showAnswerBody } from './components/pages/workbench.v2.js';
 import { initTracesPage, loadTraceList as loadTracesPage, toggleStepCard, toggleRawJson, filterTraces, selectTrace, refreshTraceList } from './components/pages/traces.js';
 import { initNavigation } from './components/pages/navigation.js';
@@ -149,14 +149,20 @@ function renderThread(state) {
     list.innerHTML = '';
     return;
   }
+  const active =
+    typeof state.activeTurn === 'number' && state.activeTurn >= 0
+      ? state.activeTurn
+      : turns.length - 1;
   bar.style.display = '';
   list.innerHTML = turns
     .map((turn, index) => {
-      const current = index === turns.length - 1 ? ' is-current' : '';
+      const isActive = index === active;
+      const label = escapeHtml(turn.question || `Turn ${index + 1}`);
       return (
-        `<li class="wb-thread-item${current}">` +
+        `<li class="wb-thread-item${isActive ? ' is-current' : ''}">` +
         `<span class="wb-thread-num">${index + 1}</span>` +
-        `<span class="wb-thread-q">${escapeHtml(turn.question || '')}</span>` +
+        `<button type="button" class="wb-thread-q" data-turn-index="${index}" ` +
+        `title="Show this answer" aria-current="${isActive}">${label}</button>` +
         `</li>`
       );
     })
@@ -165,14 +171,94 @@ function renderThread(state) {
   if (input) input.placeholder = 'Ask a follow-up, e.g. "and in October?"';
 }
 
-/** Remember an answered turn and the thread it belongs to. */
+/** Remember an answered turn (with its response) and the thread it belongs to. */
 function recordTurn(question, data) {
   if (data && data.conversation_id) setConversation(data.conversation_id);
   appendTurn({
     question,
     taskId: (data && data.task_id) || '',
     conversationId: (data && data.conversation_id) || '',
+    data: data || null,
   });
+}
+
+/** Parse the stored "start .. end (comparison)" timeframe back into a plan. */
+function parseTimeframe(text) {
+  const match = /^(\S+) \.\. (\S+?)(?:\s*\((.*)\))?$/.exec(String(text || '').trim());
+  if (!match) return {};
+  return { start: match[1], end: match[2], comparison: match[3] || '', granularity: '' };
+}
+
+/**
+ * Build the answer-panel shape from a stored turn.
+ *
+ * The turn is the compact copy the server keeps; the full investigation stays in
+ * the trace, reachable with View trace. This is enough to read the earlier answer
+ * and the findings it rested on.
+ */
+function turnToResponse(turn, conversationId) {
+  const findings = (turn.findings || []).map((claim, index) => ({
+    id: `h${index + 1}`,
+    claim,
+    evidence_query_ids: [],
+    numbers: {},
+  }));
+  return {
+    task_id: turn.task_id || '',
+    question: turn.question || '',
+    status: 'done',
+    conversation_id: conversationId,
+    plan:
+      turn.metric || turn.timeframe
+        ? {
+            metric_definition: turn.metric || '',
+            timeframe: parseTimeframe(turn.timeframe),
+            checks: [],
+            answerable: true,
+            assumptions: [],
+            blocking_gap: null,
+          }
+        : null,
+    investigation: { findings, queries: [] },
+    answer: {
+      headline: turn.headline || '',
+      answer: turn.answer || '',
+      findings,
+      assumptions: [],
+      limitations: [],
+      confidence: turn.confidence || 'medium',
+    },
+    tokens_in: 0,
+    tokens_out: 0,
+    settings: {},
+    restored: true,
+  };
+}
+
+/**
+ * Restore the most recent conversation on load, so earlier responses survive a
+ * reload. The stored turns are compact; View trace still reaches the full run.
+ */
+async function restoreConversation() {
+  const listed = await listConversations();
+  if (!listed.success || !Array.isArray(listed.data) || !listed.data.length) return;
+  const fetched = await getConversation(listed.data[0].conversation_id);
+  if (!fetched.success || !fetched.data || !Array.isArray(fetched.data.turns)) return;
+  const conversationId = fetched.data.conversation_id;
+  if (!fetched.data.turns.length) return;
+
+  setConversation(conversationId);
+  fetched.data.turns.forEach((turn) => {
+    appendTurn({
+      question: turn.question,
+      taskId: turn.task_id,
+      conversationId,
+      data: turnToResponse(turn, conversationId),
+      restored: true,
+    });
+  });
+  const last = fetched.data.turns[fetched.data.turns.length - 1];
+  renderAnswerFromResponse(turnToResponse(last, conversationId));
 }
 
 /**
@@ -328,6 +414,32 @@ function initAppState() {
         title: 'New conversation',
         timeout: 4000,
       });
+    });
+  }
+
+  // Clicking a question in the thread shows that turn's answer again. The
+  // listener is delegated, so it survives the thread re-rendering.
+  const threadList = $('#conversation-thread-list');
+  if (threadList && !threadList.dataset.turnWired) {
+    threadList.dataset.turnWired = '1';
+    threadList.addEventListener('click', (event) => {
+      const button = event.target.closest('[data-turn-index]');
+      if (!button) return;
+      const index = Number(button.dataset.turnIndex);
+      const turn = getQueryState().turns[index];
+      if (!turn || !turn.data) return;
+      setActiveTurn(index);
+      renderAnswerFromResponse(turn.data);
+      const resultsArea = $('#results-area');
+      if (resultsArea) {
+        const reduce =
+          window.matchMedia &&
+          window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        resultsArea.scrollIntoView({
+          behavior: reduce ? 'auto' : 'smooth',
+          block: 'start',
+        });
+      }
     });
   }
 }
@@ -629,6 +741,9 @@ initWorkbenchPage({
     { id: 'region-fashion', question: 'What is the monthly order breakdown by region?' },
   ]
 });
+
+// Bring back the most recent conversation, so earlier answers survive a reload.
+restoreConversation();
 
 // Expose selectTrace globally for Inspect button (inline handler in index.html:2220)
 window.selectTrace = selectTrace;

@@ -76,18 +76,24 @@ function truncate(text, max) {
   return s.length > max ? `${s.slice(0, max - 1)}…` : s;
 }
 
+/**
+ * A value a reader can tell apart from its neighbours: two decimals are not
+ * enough for a rate (0.0645 would read as 0.06), and cents do not matter for a
+ * revenue bar.
+ */
 function formatValue(n) {
-  const rounded = Math.round(n * 100) / 100;
-  return Math.abs(rounded) >= 1000
-    ? rounded.toLocaleString(undefined, { maximumFractionDigits: 1 })
-    : String(rounded);
+  const abs = Math.abs(n);
+  if (abs === 0) return '0';
+  const digits = abs >= 1000 ? 1 : abs >= 0.01 ? 4 : 5;
+  return n.toLocaleString(undefined, { maximumFractionDigits: digits });
 }
 
-function horizontalBars(labelHeader, valueHeader, pairs) {
-  const shown =
-    pairs.length > MAX_BAR_ROWS
-      ? [...pairs].sort((a, b) => b.value - a.value).slice(0, MAX_BAR_ROWS)
-      : pairs;
+function horizontalBars(labelHeader, valueHeader, pairs, temporal) {
+  // A ranking reads best sorted; a time series must keep its order.
+  const ordered = temporal
+    ? [...pairs]
+    : [...pairs].sort((a, b) => b.value - a.value);
+  const shown = ordered.length > MAX_BAR_ROWS ? ordered.slice(0, MAX_BAR_ROWS) : ordered;
 
   const w = 340;
   const rowH = 26;
@@ -97,7 +103,9 @@ function horizontalBars(labelHeader, valueHeader, pairs) {
   const padT = 6;
   const h = padT + shown.length * (rowH + gap) - gap;
   const trackW = w - padL - padR;
-  const maxAbs = Math.max(...shown.map((p) => Math.abs(p.value)), 1);
+  // Scale to the largest value on screen. A floor of 1 would make every bar in a
+  // rate chart (values below 1) an invisible sliver.
+  const maxAbs = Math.max(...shown.map((p) => Math.abs(p.value))) || 1;
 
   const rows = shown
     .map((p, i) => {
@@ -120,8 +128,11 @@ function horizontalBars(labelHeader, valueHeader, pairs) {
   };
 }
 
-function lineChart(labelHeader, valueHeader, pairs) {
-  const shown = pairs.slice(0, MAX_LINE_POINTS);
+function lineChart(labelHeader, valueHeader, pairs, temporal) {
+  const ordered = temporal
+    ? [...pairs].sort((a, b) => String(a.label).localeCompare(String(b.label)))
+    : pairs;
+  const shown = ordered.slice(0, MAX_LINE_POINTS);
   const w = 340;
   const h = 132;
   const padL = 40;
@@ -172,17 +183,27 @@ function chartData(columns, preview) {
   const parsed = parsePreviewTable(columns, preview);
   if (!parsed) return null;
   const { header, rows } = parsed;
+  if (header.length < 2 || rows.length < 2) return null;
 
+  // Exactly one numeric column. More than one is a table, not a chart.
   const numericCols = [];
   for (let c = 0; c < header.length; c += 1) {
     if (rows.every((r) => toNumber(r[c]) !== null)) numericCols.push(c);
   }
   if (numericCols.length !== 1) return null;
-
   const valueCol = numericCols[0];
-  let labelCol = 0;
-  while (labelCol === valueCol) labelCol += 1;
-  if (labelCol >= header.length) return null;
+
+  // Of the non-numeric columns, exactly one may vary. `period | region | value`
+  // varies in two places, so flattening it onto one axis would be misleading.
+  const others = header.map((_, c) => c).filter((c) => c !== valueCol);
+  const varying = others.filter((c) => new Set(rows.map((r) => r[c])).size > 1);
+  if (varying.length > 1) return null;
+  const labelCol = varying.length === 1 ? varying[0] : others[0];
+  if (labelCol === undefined) return null;
+
+  // A label that repeats cannot identify one value.
+  const labels = rows.map((r) => String(r[labelCol] ?? ''));
+  if (new Set(labels).size !== labels.length) return null;
 
   const pairs = rows
     .map((r) => ({ label: r[labelCol] ?? '', value: toNumber(r[valueCol]) }))
@@ -199,9 +220,11 @@ function chartData(columns, preview) {
 export function pickChartType(columns, preview) {
   const data = chartData(columns, preview);
   if (!data) return null;
-  const labels = data.pairs.map((p) => p.label);
-  if (looksTemporal(data.header[data.labelCol], labels)) return 'line';
-  if (data.pairs.some((p) => p.value < 0)) return 'line';
+  const temporal = looksTemporal(
+    data.header[data.labelCol],
+    data.pairs.map((p) => p.label)
+  );
+  if (temporal || data.pairs.some((p) => p.value < 0)) return 'line';
   return 'bar';
 }
 
@@ -216,11 +239,14 @@ export function pickChartType(columns, preview) {
 export function buildChart(columns, preview, type = null) {
   const data = chartData(columns, preview);
   if (!data) return null;
+  const labelHeader = data.header[data.labelCol];
+  const valueHeader = data.header[data.valueCol];
+  const temporal = looksTemporal(labelHeader, data.pairs.map((p) => p.label));
   const chosen = type === 'bar' || type === 'line' ? type : pickChartType(columns, preview);
   if (chosen === 'line') {
-    return lineChart(data.header[data.labelCol], data.header[data.valueCol], data.pairs);
+    return lineChart(labelHeader, valueHeader, data.pairs, temporal);
   }
-  return horizontalBars(data.header[data.labelCol], data.header[data.valueCol], data.pairs);
+  return horizontalBars(labelHeader, valueHeader, data.pairs, temporal);
 }
 
 /**

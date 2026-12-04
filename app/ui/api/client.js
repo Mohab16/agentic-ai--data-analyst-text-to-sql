@@ -85,6 +85,45 @@ export async function getTrace(taskId) {
 }
 
 // ---------------------------------------------------------------------------
+// Conversations (multi-turn history)
+// ---------------------------------------------------------------------------
+
+/**
+ * GET /conversations
+ * Lists stored conversations, most recently updated first.
+ */
+export async function listConversations() {
+  try {
+    const res = await fetch(`${API_BASE}/conversations`);
+    if (!res.ok) {
+      return { success: false, error: `Failed to load conversations: ${res.status}` };
+    }
+    return { success: true, data: await res.json() };
+  } catch (err) {
+    return { success: false, error: `Network error: ${err.message}` };
+  }
+}
+
+/**
+ * GET /conversations/{conversation_id}
+ * The turns of one stored conversation.
+ */
+export async function getConversation(conversationId) {
+  if (!conversationId) return { success: false, error: 'no conversation id' };
+  try {
+    const res = await fetch(
+      `${API_BASE}/conversations/${encodeURIComponent(conversationId)}`,
+    );
+    if (!res.ok) {
+      return { success: false, error: `Conversation not found: ${res.status}` };
+    }
+    return { success: true, data: await res.json() };
+  } catch (err) {
+    return { success: false, error: `Network error: ${err.message}` };
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Question/Answer
 // ---------------------------------------------------------------------------
 
