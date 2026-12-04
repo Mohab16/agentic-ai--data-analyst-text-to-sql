@@ -15,9 +15,11 @@ from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from hashlib import sha256
+from typing import Any
 
 from core.config import Settings
-from core.context import build_context
+from core.context import AGENT_CONTEXT_BUDGETS, build_context
+from core.control import RunControl, RunStopped
 from core.trace import TraceSink
 from core.types import (
     AgentResult,
@@ -26,6 +28,7 @@ from core.types import (
     Step,
     TaskState,
     TraceEvent,
+    to_dict,
 )
 
 # The three roles of this workflow, by cognitive function (A-02, A-03).
@@ -33,8 +36,10 @@ from core.types import (
 # what exists, and a test asserts it never claims more.
 AGENT_KEYS: tuple[str, ...] = ("planner", "investigator", "reporter")
 
-# Artifacts present before the first step: the question and the schema digest.
-ROOT_ARTIFACTS: tuple[str, ...] = ("question", "schema")
+# Artifacts present before the first step: the question, the schema digest, the
+# governed metrics catalog, and the prior turns of a follow-up conversation
+# (empty on a first turn).
+ROOT_ARTIFACTS: tuple[str, ...] = ("question", "schema", "metrics", "history")
 
 AgentFn = Callable[[str, Settings], AgentResult]
 
@@ -45,6 +50,12 @@ class RunOutcome:
 
     state: TaskState
     artifacts: dict[str, AgentResult]
+    # True when the answer came from the cache and no model was called.
+    cached: bool = False
+    # Set when the planner needs the user to resolve an ambiguity first.
+    clarification: str | None = None
+    # Set when this run is part of a multi-turn conversation.
+    conversation_id: str | None = None
 
 
 def build_plan(task_id: str, *, max_steps: int = 12) -> Plan:
@@ -57,9 +68,11 @@ def build_plan(task_id: str, *, max_steps: int = 12) -> Plan:
                 "Turn the business question into an investigation plan: define the "
                 "metric, resolve the time period to concrete dates, state the "
                 "comparison baseline, list the checks worth running, and record "
-                "assumptions. If the schema cannot answer the question, say so."
+                "assumptions. If the question refers back to an earlier turn, use "
+                "the conversation history to resolve it. If the schema cannot "
+                "answer the question, say so."
             ),
-            reads=("question", "schema"),
+            reads=("question", "schema", "metrics", "history"),
         ),
         Step(
             id="investigate",
@@ -146,6 +159,8 @@ def execute(
     settings: Settings,
     trace: TraceSink,
     roots: Mapping[str, AgentResult],
+    *,
+    control: RunControl | None = None,
 ) -> RunOutcome:
     """Run the steps in order. Stop on the first agent error (O-02, E-01)."""
     validate_plan(plan, set(agents), set(roots))
@@ -170,7 +185,26 @@ def execute(
                 artifacts=artifacts,
             )
 
-        context, truncated = build_context(step, artifacts, settings.context_budget)
+        # A cancellation or a deadline can arrive between steps.
+        if control is not None:
+            try:
+                control.check()
+            except RunStopped as stop:
+                return RunOutcome(
+                    state=replace(
+                        state,
+                        status="error",
+                        current_step=step.id,
+                        error=str(stop),
+                    ),
+                    artifacts=artifacts,
+                )
+
+        agent_budget = AGENT_CONTEXT_BUDGETS.get(step.agent, settings.context_budget)
+        # The global CONTEXT_BUDGET is a hard ceiling; the per-agent value is the
+        # tighter default. Either one can force truncation.
+        budget = min(agent_budget, settings.context_budget)
+        context, truncated = build_context(step, artifacts, settings, budget)
         state = replace(state, current_step=step.id)
 
         step_started = time.monotonic()
@@ -192,6 +226,7 @@ def execute(
                 tokens_in=result.tokens_in,
                 tokens_out=result.tokens_out,
                 error=result.error,
+                artifact=_bounded_artifact(result.data),
             )
         )
 
@@ -208,16 +243,41 @@ def execute(
                 artifacts=artifacts,
             )
 
+        clarification = _clarification_of(result)
+        if clarification is not None:
+            return RunOutcome(
+                state=replace(
+                    state,
+                    status="needs_clarification",
+                    current_step=None,
+                ),
+                artifacts=artifacts,
+                clarification=clarification,
+            )
+
     return RunOutcome(
         state=replace(state, status="done", current_step=None),
         artifacts=artifacts,
     )
 
 
+def _clarification_of(result: AgentResult) -> str | None:
+    """The planner's one clarifying question, if it asked for one."""
+    if result.status != "ok" or not isinstance(result.data, dict):
+        return None
+    value = result.data.get("clarification")
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
 def _call_agent(agent: AgentFn, context: str, settings: Settings) -> AgentResult:
     """An agent that raises violates its contract; convert it to a typed error."""
     try:
         return agent(context, settings)
+    except RunStopped as stop:
+        # A cancelled or timed-out run is a typed outcome, not a crash.
+        return AgentResult(status="error", error=str(stop))
     except Exception as exc:  # noqa: BLE001 - contract boundary, recorded in trace
         return AgentResult(
             status="error",
@@ -231,6 +291,30 @@ def _outcome(result: AgentResult, truncated: bool) -> str:
     if truncated:
         return "truncated"
     return "ok"
+
+
+# One string in an artifact (a SQL statement, an error message) should never
+# bloat a trace file. Normal fields are far under this and pass through intact.
+_ARTIFACT_STRING_LIMIT = 4_000
+
+
+def _bounded_artifact(data: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The step's structured output, JSON-ready and size-bounded for the trace."""
+    if not data:
+        return None
+    return _truncate_strings(to_dict(data))
+
+
+def _truncate_strings(value: Any) -> Any:
+    if isinstance(value, str):
+        if len(value) <= _ARTIFACT_STRING_LIMIT:
+            return value
+        return value[: _ARTIFACT_STRING_LIMIT - 3] + "..."
+    if isinstance(value, list):
+        return [_truncate_strings(item) for item in value]
+    if isinstance(value, dict):
+        return {str(key): _truncate_strings(item) for key, item in value.items()}
+    return value
 
 
 def _prompt_hash(step: Step, context: str) -> str:

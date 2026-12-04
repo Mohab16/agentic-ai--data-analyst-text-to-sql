@@ -13,6 +13,8 @@ import pytest
 
 from agents.planner import (
     PlanPayloadInvalid,
+    _PLANNER_MAX_TOKENS,
+    _PLAN_CHECKS_MAX,
     make_planner,
     parse_plan_payload,
     render_plan_summary,
@@ -114,12 +116,12 @@ def test_the_context_is_the_user_message_and_the_instruction_is_static(
     assert [message.role for message in request.messages] == ["user"]
     assert request.messages[0].content == CONTEXT
     assert request.json_mode is True
-    assert request.max_tokens == settings.llm_max_tokens
+    assert request.max_tokens == min(settings.llm_max_tokens, _PLANNER_MAX_TOKENS)
 
 
 def test_the_instruction_states_the_check_limit(settings: Settings, scripted_llm) -> None:
     _result, client = plan(settings, scripted_llm, json.dumps(valid_payload()))
-    assert f"1 and {settings.max_queries} checks" in client.requests[0].system
+    assert f"1 and {min(settings.max_queries, _PLAN_CHECKS_MAX)} checks" in client.requests[0].system
 
 
 def test_the_instruction_forbids_sql_in_the_plan(settings: Settings, scripted_llm) -> None:
@@ -289,12 +291,16 @@ def test_duplicate_check_ids_are_rejected() -> None:
     assert any("duplicated" in problem for problem in problems_for(payload))
 
 
-@pytest.mark.parametrize("bad_id", ["C1", "1c", "with space", "", "c-1"])
-def test_check_ids_must_be_slugs(bad_id: str) -> None:
+@pytest.mark.parametrize(
+    ("bad_id", "expected"),
+    [("C1", "c1"), ("1c", "n_1c"), ("with space", "with_space"), ("", "check_0"), ("c-1", "c_1")],
+)
+def test_check_ids_are_normalised_not_rejected(bad_id: str, expected: str) -> None:
     payload = valid_payload(
         checks=[{"id": bad_id, "question": "q", "method": "m"}]
     )
-    assert any(".id must match" in problem for problem in problems_for(payload))
+    plan = parse_plan_payload(payload, max_checks=8)
+    assert plan.checks[0].id == expected
 
 
 def test_a_check_without_a_question_is_rejected() -> None:
@@ -370,6 +376,48 @@ def test_an_unanswerable_plan_may_not_list_checks() -> None:
 
 
 # --------------------------------------------------------------------------
+# Clarification
+# --------------------------------------------------------------------------
+
+
+def test_a_clarification_allows_an_empty_check_list() -> None:
+    payload = valid_payload(
+        checks=[], clarification="Do you mean gross revenue or net revenue?"
+    )
+    plan = parse_plan_payload(payload, max_checks=8)
+
+    assert plan.answerable is True
+    assert plan.checks == ()
+    assert plan.clarification == "Do you mean gross revenue or net revenue?"
+
+
+def test_ambiguities_are_kept_with_the_question() -> None:
+    payload = valid_payload(
+        checks=[],
+        clarification="Which period and which revenue?",
+        ambiguities=["timeframe", "metric definition"],
+    )
+    plan = parse_plan_payload(payload, max_checks=8)
+    assert plan.ambiguities == ("timeframe", "metric definition")
+
+
+def test_a_too_long_clarification_is_reported() -> None:
+    payload = valid_payload(checks=[], clarification="x" * 201)
+    assert any("clarification is longer" in p for p in problems_for(payload))
+
+
+def test_clarification_must_be_a_string() -> None:
+    payload = valid_payload(checks=[], clarification=7)
+    assert any("clarification must be a string" in p for p in problems_for(payload))
+
+
+def test_a_blank_clarification_is_no_clarification() -> None:
+    payload = valid_payload(checks=[], clarification="   ")
+    # answerable=true with no checks and no question is still a contract error.
+    assert any("checks must contain" in p for p in problems_for(payload))
+
+
+# --------------------------------------------------------------------------
 # Summary
 # --------------------------------------------------------------------------
 
@@ -387,4 +435,17 @@ def test_the_summary_shows_methods_and_dimensions() -> None:
 def test_the_summary_says_none_when_there_are_no_checks() -> None:
     payload = valid_payload(answerable=False, checks=[], blocking_gap="no data")
     text = render_plan_summary(parse_plan_payload(payload, max_checks=8))
+    assert "checks: none" in text
+
+
+def test_the_summary_shows_a_clarification_and_ambiguities() -> None:
+    payload = valid_payload(
+        checks=[],
+        clarification="Gross or net?",
+        ambiguities=["metric definition"],
+    )
+    text = render_plan_summary(parse_plan_payload(payload, max_checks=8))
+    assert "clarification: Gross or net?" in text
+    assert "ambiguities:" in text
+    assert "metric definition" in text
     assert "checks: none" in text

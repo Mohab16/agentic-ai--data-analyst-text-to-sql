@@ -11,13 +11,15 @@ runs a guarded SELECT, and checks that the read-only transaction prevents writes
 from __future__ import annotations
 
 import os
+from contextlib import contextmanager
+from datetime import date
 from typing import Any
 
 import pytest
 
 from core.config import Settings
 from core.types import BackendUnavailable
-from db.base import Database
+from db.base import ColumnInfo, Database, TableInfo
 from db.factory import build_database
 
 
@@ -115,3 +117,159 @@ def test_postgres_adapter_is_read_only(env: dict[str, str]) -> None:
             database.close()
     finally:
         _teardown(conn)
+
+
+# ---------------------------------------------------------------------------
+# Unit tests that need no live PostgreSQL server
+# ---------------------------------------------------------------------------
+
+
+class _FakeCursor:
+    def __init__(self, row: Any = None, rows: list[tuple[Any, ...]] | None = None,
+                 description: list[tuple[str]] | None = None) -> None:
+        self._row = row
+        self._rows = rows or []
+        self.description = description
+
+    def fetchone(self) -> Any:
+        return self._row
+
+    def fetchmany(self, size: int) -> list[tuple[Any, ...]]:
+        return self._rows[:size]
+
+    def fetchall(self) -> list[tuple[Any, ...]]:
+        return self._rows
+
+
+class _FakeConnection:
+    def __init__(self, results: list[Any]) -> None:
+        self._results = list(results)
+        self.read_only_calls: list[bool] = []
+        self.savepoint_rollbacks = 0
+        self.closed = False
+        self.statements: list[str] = []
+
+    def set_read_only(self, value: bool) -> None:
+        self.read_only_calls.append(value)
+
+    @contextmanager
+    def transaction(self) -> Any:
+        try:
+            yield
+        except Exception:
+            self.savepoint_rollbacks += 1
+            raise
+
+    def execute(self, query: Any) -> Any:
+        self.statements.append(str(query))
+        result = self._results.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    def rollback(self) -> None:
+        pass
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_sqlalchemy_style_url_is_normalized() -> None:
+    from db.postgres_source import _normalize_url
+
+    assert _normalize_url("postgresql://u:p@h:1/db") == "postgresql://u:p@h:1/db"
+    assert (
+        _normalize_url("postgresql+psycopg://u:p@h:1/db")
+        == "postgresql://u:p@h:1/db"
+    )
+    assert _normalize_url("postgres+psycopg://u:p@h:1/db") == "postgresql://u:p@h:1/db"
+    assert (
+        _normalize_url("postgresql+psycopg2://u:p@h:1/db")
+        == "postgresql+psycopg2://u:p@h:1/db"
+    )
+
+
+def test_data_span_handles_datetimes_and_survives_a_failed_column() -> None:
+    from datetime import date, datetime
+
+    from db.postgres_source import _data_span
+
+    table = TableInfo(
+        name="orders",
+        columns=(
+            ColumnInfo(name="created_at", type="TIMESTAMP"),
+            ColumnInfo(name="order_date", type="DATE"),
+        ),
+    )
+    conn = _FakeConnection(
+        [
+            RuntimeError("permission denied"),  # first date column fails
+            _FakeCursor(
+                row=(
+                    datetime(2024, 1, 1, 23, 30),
+                    datetime(2024, 12, 31, 23, 59),
+                )
+            ),
+        ]
+    )
+    span = _data_span(conn, [table])
+    assert span == (date(2024, 1, 1), date(2024, 12, 31))
+    assert conn.savepoint_rollbacks == 1
+
+
+def test_build_calls_set_read_only_and_closes_on_introspection_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from db.base import SchemaSnapshot
+    from db.postgres_source import PostgresDatabase
+
+    snapshot = SchemaSnapshot(backend="postgres", as_of="2026-12-02", tables=())
+    conn = _FakeConnection([])
+    monkeypatch.setattr(
+        "psycopg.connect", lambda url, autocommit=False: conn
+    )
+    monkeypatch.setattr(
+        "db.postgres_source._introspect", lambda *args, **kwargs: snapshot
+    )
+    database = PostgresDatabase.build(
+        url="postgresql+psycopg://u:p@h:1/db", reference_date=date(2026, 12, 2)
+    )
+    assert conn.read_only_calls == [True]
+    database.close()
+    assert conn.closed
+
+    failing = _FakeConnection([])
+    monkeypatch.setattr("psycopg.connect", lambda url, autocommit=False: failing)
+
+    def explode(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("introspection failed")
+
+    monkeypatch.setattr("db.postgres_source._introspect", explode)
+    with pytest.raises(RuntimeError):
+        PostgresDatabase.build(url="postgresql://u:p@h:1/db")
+    assert failing.closed
+
+
+def test_execute_rolls_back_the_savepoint_and_keeps_the_transaction_usable() -> None:
+    from db.base import QueryError, QueryResult, SchemaSnapshot
+    from db.postgres_source import PostgresDatabase
+
+    conn = _FakeConnection(
+        [
+            _FakeCursor(),  # SET LOCAL statement_timeout
+            RuntimeError("bad column"),  # the guarded statement fails
+            _FakeCursor(),  # SET LOCAL for the next attempt
+            _FakeCursor(rows=[(1,)], description=[("n",)]),
+        ]
+    )
+    database = PostgresDatabase(
+        conn, SchemaSnapshot(backend="postgres", as_of="2026-12-02", tables=())
+    )
+
+    failure = database.execute("SELECT broken", max_rows=10, timeout_ms=1000)
+    assert isinstance(failure, QueryError)
+    assert conn.savepoint_rollbacks == 1
+
+    success = database.execute("SELECT 1 AS n", max_rows=10, timeout_ms=1000)
+    assert isinstance(success, QueryResult)
+    assert success.rows == ((1,),)

@@ -27,6 +27,7 @@ QUESTION = "Why did our revenue drop this month?"
 
 PLAN_PAYLOAD = {
     "metric_definition": "revenue = SUM(order_items.line_total) for completed orders",
+    "metric_type": "gross",
     "timeframe": {
         "start": "2026-10-01",
         "end": "2026-10-31",
@@ -47,7 +48,7 @@ PLAN_PAYLOAD = {
 }
 
 
-_MOCK_COMPLETED_ORDERS = 2797
+_MOCK_COMPLETED_ORDERS = 2631
 
 ANSWER_PAYLOAD = {
     "headline": "Completed orders rose.",
@@ -240,7 +241,7 @@ def scripted_planner(monkeypatch: pytest.MonkeyPatch, scripted_llm, *replies: ob
     client = scripted_llm(list(replies))
     monkeypatch.setattr(
         "wire.build_agents",
-        lambda settings, database: {"planner": make_planner(client)},
+        lambda settings, database, control=None: {"planner": make_planner(client)},
     )
     return client
 
@@ -282,6 +283,59 @@ def test_plan_json_is_machine_readable(
     assert payload["plan"]["checks"][0]["id"] == "c1"
     assert payload["tokens_in"] == 10
     assert payload["settings"]["llm_model"] == "test-model"
+
+
+def test_a_clarifying_plan_is_not_a_failure(
+    configured: None,
+    monkeypatch: pytest.MonkeyPatch,
+    scripted_llm,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    payload = {
+        **PLAN_PAYLOAD,
+        "checks": [],
+        "clarification": "Do you mean gross revenue or net revenue?",
+        "ambiguities": ["metric definition"],
+    }
+    scripted_run(monkeypatch, scripted_llm, json.dumps(payload))
+
+    assert main([QUESTION]) == EXIT_OK
+    out = capsys.readouterr().out
+    assert "clarification needed:" in out
+    assert "gross revenue or net revenue" in out
+    assert "--clarify" in out
+
+
+def test_clarification_json_names_the_status(
+    configured: None,
+    monkeypatch: pytest.MonkeyPatch,
+    scripted_llm,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    payload = {
+        **PLAN_PAYLOAD,
+        "checks": [],
+        "clarification": "Gross or net?",
+    }
+    scripted_run(monkeypatch, scripted_llm, json.dumps(payload))
+
+    assert main(["--json", QUESTION]) == EXIT_OK
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "needs_clarification"
+    assert out["clarification"] == "Gross or net?"
+
+
+def test_clarify_flag_is_appended_to_the_planner_question(
+    configured: None,
+    monkeypatch: pytest.MonkeyPatch,
+    scripted_llm,
+) -> None:
+    client = scripted_planner(monkeypatch, scripted_llm, json.dumps(PLAN_PAYLOAD))
+
+    assert main(["--plan", "--clarify", "gross revenue", QUESTION]) == EXIT_OK
+    prompt = client.requests[0].messages[0].content
+    assert QUESTION in prompt
+    assert "Clarification: gross revenue" in prompt
 
 
 def test_plan_writes_one_trace_event(
@@ -391,6 +445,60 @@ def test_dry_run_writes_no_trace_file(configured: None, trace_dir: Path) -> None
     assert not trace_dir.exists() or list(trace_dir.iterdir()) == []
 
 
+def test_metrics_command_validates_the_shipped_catalog(
+    configured: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["--metrics"]) == EXIT_OK
+    out = capsys.readouterr().out
+    assert "gross_revenue" in out
+    assert "Schema validation: ok" in out
+
+
+def test_metrics_command_reports_a_bad_catalog(
+    configured: None, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "catalog.json"
+    path.write_text('{"metrics": [{"id": "Bad Id"}]}', encoding="utf-8")
+    assert main(["--metrics", "--metrics-path", str(path)]) == EXIT_CONFIG
+    assert "metrics error" in capsys.readouterr().err
+
+
+def test_the_eval_cli_prints_the_calibration_table(
+    configured: None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from evals.harness import CaseResult, SuiteResult
+
+    result = CaseResult(
+        case_id="c",
+        question="q",
+        attempt=1,
+        passed=True,
+        checks=(),
+        failures=(),
+        task_id="tsk_c",
+        status="done",
+        stop_reason=None,
+        headline="h",
+        tokens_in=1,
+        tokens_out=1,
+        duration_s=1.0,
+        cached=False,
+        confidence="high",
+        confidence_score=90,
+    )
+    suite = SuiteResult(results=(result,), fixture={}, model="test-model")
+    monkeypatch.setattr("evals.harness.load_dataset", lambda _path: ({}, (object(),)))
+    monkeypatch.setattr("evals.harness.run_suite", lambda *a, **k: suite)
+
+    assert main(["--eval", "--eval-limit", "1"]) == EXIT_OK
+    out = capsys.readouterr().out
+    assert "Calibration" in out
+    assert "high" in out
+    assert "90" in out
+
+
 # --------------------------------------------------------------------------
 # A question: plan, then investigate, through the real tools
 # --------------------------------------------------------------------------
@@ -411,7 +519,7 @@ def scripted_run(
     """
     client = scripted_llm(list(replies) + list(reporter_replies))
 
-    def build(settings, database):
+    def build(settings, database, control=None):
         return {
             "planner": make_planner(client),
             "investigator": make_investigator(
@@ -434,10 +542,11 @@ def call_execute(sql: str, *, call_id: str = "call_1") -> LLMResponse:
     )
 
 
-# The mock warehouse (seed 7) returns 5982 completed orders. Every scripted finding
+# The mock warehouse (seed 7, 12 months, as of 2026-12-02) returns 2631
+# completed orders. Every scripted finding
 # must cite a number that actually appears in that row, or the investigator's
 # number validator rejects it (Phase 8).
-_MOCK_COMPLETED_ORDERS = 2797
+_MOCK_COMPLETED_ORDERS = 2631
 
 
 def findings_reply(
@@ -511,7 +620,7 @@ def test_a_question_json_carries_the_evidence(
     assert main(["--json", QUESTION]) == EXIT_OK
     payload = json.loads(capsys.readouterr().out)
     assert payload["plan"]["metric_definition"].startswith("revenue")
-    assert payload["investigation"]["findings"][0]["numbers"] == {"orders": 2797.0}
+    assert payload["investigation"]["findings"][0]["numbers"] == {"orders": 2631.0}
     queries = payload["investigation"]["queries"]
     assert len(queries) == 1
     assert queries[0]["status"] == "ok"

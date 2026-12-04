@@ -1,0 +1,163 @@
+/**
+ * components/plan-tab.css
+ *
+ * Plan tab: the metric being investigated, its parameters, assumptions, and
+ * any blocking gaps.
+ */
+
+/* ---------- Metric ---------- */
+
+.wb-plan-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-bottom: 16px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid var(--border-color);
+}
+
+.wb-plan-eyebrow {
+  color: var(--text-3);
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.wb-plan-metric-value {
+  color: var(--text);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+/* ---------- Stat grid ---------- */
+
+.wb-plan-stats {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin: 0;
+}
+
+.wb-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  background: var(--surface-2);
+}
+
+.wb-stat-wide {
+  grid-column: 1 / -1;
+}
+
+.wb-stat dt {
+  color: var(--text-3);
+  font-size: 9.5px;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.wb-stat dd {
+  margin: 0;
+  color: var(--text);
+  font-size: var(--text-sm);
+  font-weight: 550;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- Status pill ---------- */
+
+.wb-status {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.wb-status.yes {
+  background: var(--success-soft);
+  color: var(--success);
+}
+
+.wb-status.no {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.wb-status:not(.yes):not(.no) {
+  background: var(--surface-3);
+  color: var(--text-3);
+}
+
+/* ---------- Blocks ---------- */
+
+.wb-plan-block {
+  margin-top: 18px;
+}
+
+.wb-plan-block h4 {
+  margin: 0 0 8px;
+  color: var(--text-3);
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.wb-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.wb-list li {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+.wb-list li::before {
+  content: "";
+  flex: none;
+  width: 5px;
+  height: 5px;
+  margin-top: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.wb-list-empty {
+  color: var(--text-3);
+  font-style: italic;
+}
+
+.wb-list-empty::before {
+  background: var(--text-3);
+}
+
+@media (max-width: 480px) {
+  .wb-plan-stats {
+    grid-template-columns: 1fr;
+  }
+}

@@ -5,7 +5,9 @@ Two rules shape this file.
 **We own the retry loop.** The SDK's own retry is disabled (`max_retries=0`) so
 the number of attempts is knowable: it is printed, traced, and bounded by
 `LLM_MAX_RETRIES`. Retries happen only for failures that can succeed on a second
-attempt — rate limits, timeouts, connection errors, and 5xx.
+attempt — rate limits, timeouts, connection errors, and 5xx. Waits use
+exponential backoff with equal jitter, honour the provider's `Retry-After` when
+present, and never exceed `LLM_RETRY_MAX_S` in total.
 
 **Errors are values with stable kinds.** A 401 and a 429 need different reactions
 (fix credentials vs. wait), so the kind is part of the contract, and messages are
@@ -15,8 +17,11 @@ redacted before they leave this module (G-05).
 from __future__ import annotations
 
 import json
+import random
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import openai
@@ -32,6 +37,10 @@ from llm.base import (
 )
 
 _MESSAGE_LIMIT = 400
+# Base delay doubles per attempt; the cap keeps a long outage from parking a
+# request for minutes, and the total budget bounds the sum of all waits.
+_BACKOFF_BASE_S = 0.5
+_BACKOFF_CAP_S = 20.0
 
 
 def _build_client(settings: Settings) -> openai.OpenAI:
@@ -52,14 +61,18 @@ class OpenAICompatibleClient:
         *,
         client: openai.OpenAI | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        rng: Callable[[], float] = random.random,
     ) -> None:
         self._settings = settings
         self._client = client or _build_client(settings)
         self._sleep = sleep
+        self._rng = rng
         self._redactor = Redactor(settings.secrets())
 
     def complete(self, request: LLMRequest) -> LLMResponse:
         limit = self._settings.llm_max_retries
+        budget = self._settings.llm_retry_max_s
+        deadline = time.monotonic() + budget if budget > 0 else None
         for attempt in range(limit + 1):
             attempts = attempt + 1
             try:
@@ -68,12 +81,29 @@ class OpenAICompatibleClient:
                 error = self._map(exc, attempts=attempts)
                 if not error.retryable or attempt >= limit:
                     raise error from exc
-                self._sleep(_backoff(attempt))
+                delay = self._delay(attempt, _retry_after(exc))
+                if deadline is not None and time.monotonic() + delay > deadline:
+                    raise error from exc
+                self._sleep(delay)
                 continue
             return _parse(response, attempts=attempts)
 
         # The loop returns or raises; this line only satisfies the type checker.
         raise LLMError("unknown", "no attempt was made")
+
+    def _delay(self, attempt: int, retry_after: float | None) -> float:
+        """Seconds to wait before the next attempt.
+
+        The provider's `Retry-After` wins when present (capped). Otherwise use
+        equal jitter: half the exponential ceiling plus a random share of the
+        other half, so a shared outage does not make every client retry at once
+        while a non-zero floor remains.
+        """
+        if retry_after is not None:
+            return min(_BACKOFF_CAP_S, max(0.0, retry_after))
+        ceiling = min(_BACKOFF_CAP_S, _BACKOFF_BASE_S * (2**attempt))
+        half = ceiling / 2
+        return half + self._rng() * half
 
     def _create(self, request: LLMRequest) -> Any:
         payload: dict[str, Any] = {
@@ -118,12 +148,37 @@ def _classify(exc: openai.OpenAIError) -> tuple[str, bool]:
         return "connection", True
     if isinstance(exc, openai.APIStatusError):
         status = getattr(exc, "status_code", 0) or 0
-        return ("server", True) if status >= 500 else ("api_error", False)
+        if status >= 500 or status == 425:
+            return "server", True
+        if status == 408:
+            return "timeout", True
+        return "api_error", False
     return "unknown", False
 
 
-def _backoff(attempt: int) -> float:
-    return min(8.0, 0.5 * (2**attempt))
+def _retry_after(exc: openai.OpenAIError) -> float | None:
+    """The provider's Retry-After in seconds, if it sent a usable one."""
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return None
+    raw = headers.get("retry-after")
+    if not raw:
+        return None
+    text = str(raw).strip()
+    try:
+        return max(0.0, float(text))
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(text)
+    except (TypeError, ValueError):
+        return None
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    return max(0.0, (when - datetime.now(UTC)).total_seconds())
 
 
 def _parse(response: Any, *, attempts: int) -> LLMResponse:

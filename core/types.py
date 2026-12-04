@@ -16,7 +16,9 @@ from datetime import date, datetime
 from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 
 AgentStatus = Literal["ok", "error"]
-TaskStatus = Literal["queued", "running", "done", "error", "cancelled"]
+TaskStatus = Literal[
+    "queued", "running", "done", "error", "cancelled", "needs_clarification"
+]
 TraceOutcome = Literal["ok", "error", "truncated", "skipped"]
 Backend = Literal["mock", "postgres"]
 
@@ -138,6 +140,10 @@ class TraceEvent:
     tokens_in: int = 0
     tokens_out: int = 0
     error: str | None = None
+    # The step's structured output (plan, investigation report, final answer),
+    # bounded and JSON-ready. It is written to the trace so a run can be audited
+    # and replayed after the fact. Progress frames omit it to stay lean.
+    artifact: dict[str, Any] | None = None
 
 
 # --------------------------------------------------------------------------
@@ -176,6 +182,9 @@ class InvestigationPlan:
     checks: tuple[Check, ...] = ()
     blocking_gap: str | None = None
     assumptions: tuple[str, ...] = ()
+    # One question for the user when the reading changes the answer materially.
+    clarification: str | None = None
+    ambiguities: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -231,7 +240,12 @@ class AnswerFinding:
 
 @dataclass(frozen=True)
 class FinalAnswer:
-    """Output of the reporter agent. Prose only: SQL is rendered by the CLI."""
+    """Output of the reporter agent. Prose only: SQL is rendered by the CLI.
+
+    ``confidence`` is computed from the evidence by ``core.confidence``, never
+    chosen by the model. ``confidence_score`` and ``confidence_reasons`` make the
+    level auditable: they are the 0-100 score and what moved it.
+    """
 
     headline: str
     answer: str
@@ -239,6 +253,8 @@ class FinalAnswer:
     assumptions: tuple[str, ...] = ()
     limitations: tuple[str, ...] = ()
     confidence: str = "medium"
+    confidence_score: int = 0
+    confidence_reasons: tuple[str, ...] = ()
 
 
 # --------------------------------------------------------------------------

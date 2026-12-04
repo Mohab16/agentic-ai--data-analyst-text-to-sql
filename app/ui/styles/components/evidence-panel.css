@@ -1,0 +1,99 @@
+/**
+ * components/evidence-panel.css
+ *
+ * Shared card chrome for the workbench panels plus the segmented tab bar used
+ * by the evidence column (Plan / SQL / Checks). The panel bodies themselves are
+ * styled by plan-tab.css, sql-tab.css and checks-tab.css.
+ */
+
+/* ---------- Panel card ---------- */
+
+.wb-panel {
+  min-width: 0;
+  background: var(--surface);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-1);
+}
+
+.wb-evidence-panel {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* ---------- Segmented tabs ---------- */
+
+.wb-panel-tabs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 8px;
+  overflow-x: auto;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border-color);
+}
+
+.wb-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--text-sm);
+  font-weight: 550;
+  white-space: nowrap;
+  transition: background var(--transition-fast), color var(--transition-fast);
+}
+
+.wb-tab > svg {
+  width: 15px;
+  height: 15px;
+  color: var(--text-3);
+  transition: color var(--transition-fast);
+}
+
+.wb-tab:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.wb-tab:hover > svg {
+  color: var(--text-2);
+}
+
+.wb-tab.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.wb-tab.active > svg {
+  color: var(--accent);
+}
+
+.wb-tab-panel {
+  padding: 16px 18px;
+}
+
+/* ---------- Small shared bits inside the evidence column ---------- */
+
+.wb-gap {
+  padding: 10px 12px;
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+@media (max-width: 720px) {
+  .wb-tab-panel {
+    padding: 14px;
+  }
+}

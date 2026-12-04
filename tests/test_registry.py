@@ -9,7 +9,7 @@ from __future__ import annotations
 import pytest
 
 from core.config import Settings
-from db.base import Database
+from db.base import Database, QueryResult
 from db.factory import build_database
 from llm.base import ToolCall
 from tools.registry import ToolOutcome, Toolset, build_toolset
@@ -53,6 +53,11 @@ def test_the_sql_tool_states_the_real_limits(toolset: Toolset, settings: Setting
     assert spec.parameters["required"] == ["sql"]
 
 
+def test_the_sql_tool_names_the_dialect(toolset: Toolset) -> None:
+    assert toolset.dialect == "sqlite"
+    assert "SQLite" in toolset.specs[0].description
+
+
 def test_every_spec_declares_its_required_arguments(toolset: Toolset) -> None:
     required = {spec.name: spec.parameters["required"] for spec in toolset.specs}
     assert required["inspect_schema"] == ["table"]
@@ -84,6 +89,21 @@ def test_the_recorded_sql_is_the_statement_that_ran(toolset: Toolset) -> None:
     outcome = toolset.call(call("execute_sql", {"sql": "SELECT 1 AS one;"}))
     assert outcome.record is not None
     assert outcome.record.sql == "SELECT 1 AS one"
+
+
+def test_a_repeated_statement_is_refused_without_charging_the_budget(
+    toolset: Toolset,
+) -> None:
+    first = toolset.call(call("execute_sql", {"sql": "SELECT 1 AS one"}))
+    assert first.ok is True
+    # Same statement modulo case/whitespace/trailing semicolon.
+    again = toolset.call(call("execute_sql", {"sql": "  select 1 as one ; "}))
+    assert again.ok is False
+    assert "already ran" in again.text
+    assert toolset.queries_used == 1
+    assert toolset.refused == 1
+    assert again.record is not None
+    assert again.record.error_kind == "not_run"
 
 
 def test_a_result_preview_is_bounded(toolset: Toolset, settings: Settings) -> None:
@@ -262,3 +282,19 @@ def test_records_keep_execution_order(toolset: Toolset) -> None:
     toolset.call(call("execute_sql", {"sql": "SELECT 2 AS b"}))
 
     assert [record.id for record in toolset.records] == ["q_001", "err_001", "q_002"]
+
+
+def test_numbers_by_query_accepts_decimal_numeric_values(toolset: Toolset) -> None:
+    """PostgreSQL NUMERIC arrives as Decimal; it must still be citable evidence."""
+    from decimal import Decimal
+
+    toolset._results["q_dec"] = QueryResult(
+        query_id="q_dec",
+        sql="SELECT amount, rate, bad, flag, label FROM t",
+        columns=("amount", "rate", "bad", "flag", "label"),
+        rows=((Decimal("123.45"), Decimal("0.0213"), Decimal("NaN"), True, "x"),),
+        duration_ms=1,
+    )
+
+    numbers = toolset.numbers_by_query()
+    assert numbers["q_dec"] == (123.45, 0.0213)

@@ -1,0 +1,383 @@
+/**
+ * workbench-layout.css
+ *
+ * Workbench hero, composer, and results layout.
+ */
+
+/* ---------- Hero ---------- */
+
+.wb-header {
+  position: relative;
+  flex: none;
+  padding: 44px 24px 24px;
+  border-bottom: 1px solid var(--border-color);
+  background:
+    radial-gradient(1100px 420px at 50% -20%, var(--accent-soft), transparent 65%),
+    var(--bg);
+}
+
+.wb-hero {
+  width: min(1000px, 100%);
+  margin: 0 auto;
+}
+
+.wb-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 8px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--text-3);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.wb-title {
+  margin-top: 12px;
+  font-size: clamp(1.6rem, 3vw, 2.15rem);
+  font-weight: 650;
+  letter-spacing: -0.025em;
+  color: var(--text);
+}
+
+.wb-subtitle {
+  max-width: 660px;
+  margin-top: 8px;
+  color: var(--text-2);
+  font-size: var(--text-md);
+}
+
+/* ---------- Composer ---------- */
+
+.wb-search {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  gap: 10px;
+  margin-top: 22px;
+}
+
+.wb-search-icon {
+  position: absolute;
+  top: 50%;
+  left: 16px;
+  width: 18px;
+  height: 18px;
+  color: var(--text-3);
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+
+.wb-search .wb-question-input {
+  flex: 1;
+  min-width: 0;
+  height: 52px;
+  padding: 0 16px 0 46px;
+  background: var(--surface);
+  border-radius: 14px;
+  box-shadow: var(--shadow-1);
+  font-size: 15px;
+}
+
+.wb-search .wb-question-input:focus {
+  border-color: var(--accent);
+  box-shadow: var(--focus-ring);
+}
+
+.wb-run-btn {
+  flex: none;
+  min-width: 140px;
+  height: 52px;
+  padding: 0 22px;
+  border-radius: 14px;
+  font-size: var(--text-md);
+}
+
+.wb-run-btn .btn-loader {
+  display: none;
+  width: 16px;
+  height: 16px;
+  border: 2px solid transparent;
+  border-top-color: currentColor;
+  border-radius: 50%;
+  animation: wb-spin 0.75s linear infinite;
+}
+
+.wb-run-btn.loading .btn-text {
+  display: none;
+}
+
+.wb-run-btn.loading .btn-loader {
+  display: block;
+}
+
+.wb-stop-btn {
+  flex: none;
+  height: 52px;
+  padding: 0 18px;
+  border-radius: 14px;
+  font-size: var(--text-md);
+}
+
+@keyframes wb-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* ---------- Composer footer ---------- */
+
+.wb-composer-footer {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 14px;
+}
+
+.wb-hint {
+  color: var(--text-3);
+  font-size: var(--text-xs);
+}
+
+.wb-char-count {
+  margin-left: auto;
+  color: var(--text-3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.wb-composer-footer .preset-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: var(--text-xs);
+  font-weight: 550;
+  transition: background var(--transition-fast), border-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.wb-composer-footer .preset-chip:hover {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.wb-composer-footer .preset-chip .icon {
+  width: 14px;
+  height: 14px;
+  color: var(--text-3);
+}
+
+/* ---------- Results layout ---------- */
+
+.wb-main {
+  padding: 24px;
+  scroll-margin-top: calc(var(--topbar-height) + 8px);
+}
+
+.wb-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 420px;
+  gap: 20px;
+  width: min(1400px, 100%);
+  margin: 0 auto;
+  align-items: start;
+}
+
+@media (max-width: 1100px) {
+  .wb-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* ---------- Loading skeleton ---------- */
+
+.wb-skeleton {
+  display: none;
+  width: 100%;
+}
+
+#results-area.wb-loading .wb-grid {
+  display: none;
+}
+
+#results-area.wb-loading .wb-skeleton {
+  display: block;
+}
+
+.wb-skeleton-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 420px;
+  gap: 20px;
+  width: min(1400px, 100%);
+  margin: 0 auto;
+}
+
+.sk-panel {
+  padding: 20px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+
+.sk-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 20px;
+}
+
+.sk-subpanel {
+  padding: 14px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+}
+
+.sk-stat-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-top: 16px;
+}
+
+.sk-block {
+  height: 62px;
+}
+
+@media (max-width: 1100px) {
+  .wb-skeleton-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 720px) {
+  .wb-header {
+    padding: 30px 16px 18px;
+  }
+
+  .wb-title {
+    font-size: 1.5rem;
+  }
+
+  .wb-search {
+    flex-direction: column;
+  }
+
+  /* In column mode, center the search icon on the input, not the whole stack. */
+  .wb-search-icon {
+    top: 24px;
+  }
+
+  .wb-run-btn {
+    width: 100%;
+    height: 48px;
+  }
+
+  .wb-search .wb-question-input {
+    height: 48px;
+  }
+
+  .wb-char-count {
+    margin-left: 0;
+  }
+
+  .wb-main {
+    padding: 16px;
+  }
+}
+
+/* ---------- Conversation thread ---------- */
+
+.wb-thread {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+}
+
+.wb-thread-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-bottom: 6px;
+}
+
+.wb-thread-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-3);
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.wb-thread-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.wb-thread-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  color: var(--text-2);
+  font-size: var(--text-sm);
+  line-height: 1.4;
+}
+
+.wb-thread-item.is-current {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.wb-thread-num {
+  flex: none;
+  width: 16px;
+  color: var(--text-3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.wb-thread-q {
+  flex: 1;
+  min-width: 0;
+  padding: 2px 6px;
+  margin: -2px -6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  transition: background var(--transition-fast);
+}
+
+.wb-thread-q:hover,
+.wb-thread-q:focus-visible {
+  background: var(--surface-3);
+}
+
+.wb-thread-item.is-current .wb-thread-q {
+  color: var(--accent);
+}

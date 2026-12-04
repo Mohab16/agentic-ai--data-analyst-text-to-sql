@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -22,7 +23,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 # Which top-level package each package is allowed to import from.
 ALLOWED_IMPORTS: dict[str, set[str]] = {
-    "app": {"app", "core", "wire"},
+    "app": {"app", "core", "wire", "evals"},
     "core": {"core"},
     "db": {"db", "core"},
     "tools": {"tools", "db", "core", "llm"},
@@ -30,7 +31,7 @@ ALLOWED_IMPORTS: dict[str, set[str]] = {
     "llm": {"llm", "core"},
     "evals": {"evals", "core", "wire", "db", "tools", "agents", "llm"},
     "wire": {"wire", "core", "db", "tools", "agents", "llm"},
-    "tests": {"tests", "app", "core", "db", "tools", "agents", "llm", "wire"},
+    "tests": {"tests", "app", "core", "db", "tools", "agents", "llm", "wire", "evals"},
 }
 
 
@@ -77,6 +78,45 @@ def test_built_database_satisfies_the_protocol(settings: Settings) -> None:
     database: Database = build_database(settings)
     assert database.schema().table_names
     assert database.describe("orders").table.name == "orders"
+
+
+def test_wire_run_closes_the_database_even_on_failure(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The per-run database (and its connection) must not outlive `_run`."""
+    import wire
+    from core.orchestrator import RunOutcome
+    from core.types import AgentResult, TaskState
+
+    class _DatabaseDouble:
+        closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    database = _DatabaseDouble()
+    outcome = RunOutcome(state=TaskState(task_id="t", status="done"), artifacts={})
+    monkeypatch.setattr(wire, "open_database", lambda settings: database)
+    monkeypatch.setattr(
+        wire,
+        "schema_artifact",
+        lambda db, settings, question="": AgentResult(status="ok", text="schema"),
+    )
+    monkeypatch.setattr(wire, "build_agents", lambda settings, db, control=None: {})
+    monkeypatch.setattr(wire, "execute", lambda *args, **kwargs: outcome)
+
+    assert wire._run(settings, "q", ("plan",)) is outcome
+    assert database.closed
+
+    database.closed = False
+
+    def explode(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("agent construction failed")
+
+    monkeypatch.setattr(wire, "build_agents", explode)
+    with pytest.raises(RuntimeError):
+        wire._run(settings, "q", ("plan",))
+    assert database.closed
 
 
 # --------------------------------------------------------------------------

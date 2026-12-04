@@ -366,6 +366,29 @@ def test_rendering_truncates_wide_cells() -> None:
     assert "…" in text
 
 
+def test_rendering_shows_every_row_of_a_small_result() -> None:
+    """A small breakdown is the answer: all rows must be visible to the model."""
+    rows = tuple((f"c{i}", i) for i in range(5))
+    text = render_query_result(
+        QueryResult(
+            query_id="q_1", sql="SELECT 1", columns=("category", "n"), rows=rows
+        )
+    )
+    assert "rows (5):" in text
+    for i in range(5):
+        assert f"c{i} | {i}" in text
+    assert "more rows" not in text
+
+
+def test_rendering_samples_a_large_result() -> None:
+    rows = tuple((i,) for i in range(30))
+    text = render_query_result(
+        QueryResult(query_id="q_1", sql="SELECT 1", columns=("n",), rows=rows)
+    )
+    assert "sample (first 3 of 30 rows)" in text
+    assert "27 more rows" in text
+
+
 def test_rendering_collapses_multiline_sql() -> None:
     text = render_query_result(
         QueryResult(query_id="q_1", sql="SELECT\n  1\nFROM t", columns=("a",), rows=())

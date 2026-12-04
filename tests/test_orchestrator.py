@@ -35,6 +35,8 @@ def roots(question: str = "why did revenue drop?") -> dict[str, AgentResult]:
     return {
         "question": AgentResult(status="ok", text=question),
         "schema": AgentResult(status="ok", text="tables: orders, order_items"),
+        "metrics": AgentResult(status="ok", text="gross_revenue: SUM(line_total)"),
+        "history": AgentResult(status="ok", text=""),
     }
 
 
@@ -58,7 +60,15 @@ def test_happy_path_completes_every_step(settings: Settings) -> None:
     assert outcome.state.status == "done"
     assert outcome.state.steps_completed == 3
     assert outcome.state.current_step is None
-    assert set(outcome.artifacts) == {"question", "schema", "plan", "investigate", "answer"}
+    assert set(outcome.artifacts) == {
+        "question",
+        "schema",
+        "metrics",
+        "history",
+        "plan",
+        "investigate",
+        "answer",
+    }
 
 
 def test_one_trace_event_per_step_in_order(settings: Settings) -> None:
@@ -69,6 +79,71 @@ def test_one_trace_event_per_step_in_order(settings: Settings) -> None:
     assert [event.agent for event in trace.events] == list(AGENT_KEYS)
     assert all(event.task_id == "tsk_1" for event in trace.events)
     assert all(event.model == settings.llm_model for event in trace.events)
+
+
+def test_the_step_artifact_is_written_to_the_trace(settings: Settings) -> None:
+    trace = RecordingTrace()
+
+    def planner(_ctx: str, _settings: Settings) -> AgentResult:
+        return AgentResult(
+            status="ok", text="planned", data={"metric_definition": "revenue"}
+        )
+
+    execute(build_plan("tsk_1"), agents(planner=planner), settings, trace, roots())
+
+    assert trace.events[0].artifact == {"metric_definition": "revenue"}
+
+
+def test_a_huge_artifact_string_is_bounded(settings: Settings) -> None:
+    from core.orchestrator import _ARTIFACT_STRING_LIMIT, _bounded_artifact
+
+    artifact = _bounded_artifact(
+        {"sql": "x" * (_ARTIFACT_STRING_LIMIT + 500), "n": 1}
+    )
+    assert artifact is not None
+    assert len(artifact["sql"]) == _ARTIFACT_STRING_LIMIT
+    assert artifact["sql"].endswith("...")
+    assert artifact["n"] == 1
+
+
+def test_a_cancelled_control_stops_before_the_next_step(settings: Settings) -> None:
+    from core.control import RunControl
+
+    trace = RecordingTrace()
+    control = RunControl()
+
+    def planner(_ctx: str, _settings: Settings) -> AgentResult:
+        control.cancel()
+        return AgentResult(status="ok", text="planned")
+
+    outcome = execute(
+        build_plan("tsk_1"),
+        agents(planner=planner),
+        settings,
+        trace,
+        roots(),
+        control=control,
+    )
+
+    assert outcome.state.status == "error"
+    assert outcome.state.error.startswith("cancelled")
+    assert [event.step_id for event in trace.events] == ["plan"]
+
+
+def test_an_agent_that_raises_run_stopped_is_a_typed_error(
+    settings: Settings,
+) -> None:
+    from core.control import RunStopped
+
+    def planner(_ctx: str, _settings: Settings) -> AgentResult:
+        raise RunStopped("cancelled", "the run was cancelled")
+
+    outcome = execute(
+        build_plan("tsk_1"), agents(planner=planner), settings, RecordingTrace(), roots()
+    )
+
+    assert outcome.state.status == "error"
+    assert outcome.state.error == "cancelled: the run was cancelled"
 
 
 def test_agent_sees_its_declared_reads_only(settings: Settings) -> None:
@@ -114,6 +189,47 @@ def test_agent_error_stops_the_workflow(settings: Settings) -> None:
     assert "answer" not in outcome.artifacts
     assert [event.step_id for event in trace.events] == ["plan", "investigate"]
     assert trace.events[-1].outcome == "error"
+
+
+def test_a_clarifying_plan_stops_before_any_sql(settings: Settings) -> None:
+    trace = RecordingTrace()
+
+    def planner(_ctx: str, _settings: Settings) -> AgentResult:
+        return AgentResult(
+            status="ok",
+            text="planned",
+            data={
+                "answerable": True,
+                "checks": [],
+                "clarification": "Gross revenue or net revenue?",
+            },
+        )
+
+    def investigator(_ctx: str, _settings: Settings) -> AgentResult:
+        raise AssertionError("the investigator must not run before clarification")
+
+    outcome = execute(
+        build_plan("tsk_1"),
+        agents(planner=planner, investigator=investigator),
+        settings,
+        trace,
+        roots(),
+    )
+
+    assert outcome.state.status == "needs_clarification"
+    assert outcome.clarification == "Gross revenue or net revenue?"
+    assert outcome.state.current_step is None
+    assert outcome.state.steps_completed == 1
+    assert [event.step_id for event in trace.events] == ["plan"]
+    assert "investigate" not in outcome.artifacts
+
+
+def test_a_plan_without_a_clarification_still_finishes(settings: Settings) -> None:
+    outcome = execute(
+        build_plan("tsk_1"), agents(), settings, RecordingTrace(), roots()
+    )
+    assert outcome.state.status == "done"
+    assert outcome.clarification is None
 
 
 def test_raising_agent_becomes_a_typed_error(settings: Settings) -> None:
@@ -199,5 +315,5 @@ def test_state_is_never_left_running(settings: Settings) -> None:
 
 
 def test_root_artifact_names_are_declared() -> None:
-    assert ROOT_ARTIFACTS == ("question", "schema")
+    assert ROOT_ARTIFACTS == ("question", "schema", "metrics", "history")
     validate_plan(build_plan("tsk_1"), AGENT_KEYS, ROOT_ARTIFACTS)

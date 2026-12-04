@@ -19,3 +19,6 @@ venv/
 
 #node modules
 node_modules/
+
+# playwright mcp cache
+.playwright-mcp/

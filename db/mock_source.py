@@ -263,6 +263,13 @@ class MockDatabase(Database):
     def recent_error_ids(self) -> tuple[str, ...]:
         return self._errors.recent_ids()
 
+    def close(self) -> None:
+        """Release the in-memory SQLite connection at the end of a run."""
+        try:
+            self._connection.close()
+        except Exception:  # noqa: BLE001 - cleanup must not raise
+            pass
+
 
 def _introspect(
     connection: sqlite3.Connection,
@@ -311,6 +318,7 @@ def _introspect(
         backend="mock",
         as_of=as_of,
         tables=tuple(tables),
+        dialect="sqlite",
         data_span=data_span,
         notes=notes,
     )

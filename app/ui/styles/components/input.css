@@ -1,0 +1,75 @@
+/**
+ * components/atoms/input.css
+ * 
+ * Input variant styles extracted from the monolithic index.html inline styles.
+ */
+
+.question-input {
+    flex: 1;
+    min-width: 280px;
+    padding: 0.75rem 1rem;
+    background: var(--surface-color);
+    border: 1px solid var(--border);
+    border-radius: var(--border-radius-control);
+    color: var(--text-main);
+    font-size: 1rem;
+    outline: none;
+    resize: vertical;
+}
+
+.question-input:focus {
+    border-color: var(--accent-emerald);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.wb-question-input {
+    flex: 1;
+    min-width: 0;
+    padding: 0.75rem 1rem;
+    background: var(--surface-color);
+    border: 1px solid var(--border);
+    border-radius: var(--border-radius-control);
+    color: var(--text-main);
+    font-size: 1rem;
+    outline: none;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.wb-question-input:focus {
+    border-color: var(--accent-emerald);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.wb-question-input:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+}
+
+.trace-search {
+    width: 100%;
+    padding: 0.5rem;
+    margin: 0.5rem 0;
+    background: var(--surface-color);
+    border: 1px solid var(--border);
+    border-radius: var(--border-radius-control);
+    color: var(--text-main);
+    font-size: 0.875rem;
+    outline: none;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.trace-search:focus {
+    border-color: var(--accent-emerald);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+/* Keyboard focus: a clear ring for text inputs (mouse focus keeps the softer
+   box-shadow above). */
+.input:focus-visible,
+.wb-question-input:focus-visible,
+.trace-search:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+    border-color: var(--accent);
+    box-shadow: none;
+}

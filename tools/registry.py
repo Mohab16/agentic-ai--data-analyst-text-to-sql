@@ -21,13 +21,14 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any
 
 from core.config import Settings
 from core.types import QueryRecord, ToolError
 from db.base import Database, QueryResult
 from llm.base import ToolCall, ToolSpec
-from tools.schema import make_inspect_schema_tool
+from tools.schema import dialect_label, make_inspect_schema_tool
 from tools.sql import (
     make_error_details_tool,
     make_execute_sql_tool,
@@ -65,10 +66,11 @@ class Toolset:
 
     def __init__(self, database: Database, settings: Settings) -> None:
         self._settings = settings
+        self._dialect = getattr(database, "dialect", "")
         self._execute = make_execute_sql_tool(database, settings)
         self._inspect = make_inspect_schema_tool(database)
         self._details = make_error_details_tool(database)
-        self._specs = _build_specs(settings)
+        self._specs = _build_specs(settings, self._dialect)
         self._handlers: dict[str, Callable[[dict[str, Any]], ToolOutcome]] = {
             EXECUTE_SQL: self._execute_sql,
             INSPECT_SCHEMA: self._inspect_schema,
@@ -81,10 +83,18 @@ class Toolset:
         self.refused = 0
         self._rejections = 0
         self._results: dict[str, QueryResult] = {}
+        # Normalised statements that reached the database. Re-issuing one adds no
+        # evidence, so it is refused without charging the query budget.
+        self._executed_sql: set[str] = set()
 
     @property
     def specs(self) -> tuple[ToolSpec, ...]:
         return self._specs
+
+    @property
+    def dialect(self) -> str:
+        """The SQL dialect this toolset executes, e.g. "sqlite" or "postgres"."""
+        return self._dialect
 
     @property
     def failure_allowance(self) -> int:
@@ -128,10 +138,20 @@ class Toolset:
         if blocked is not None:
             return blocked
 
+        normalized = _normalise_sql(sql)
+        if normalized in self._executed_sql:
+            return self._not_run(
+                sql,
+                "this is a statement you already ran; repeating it adds no "
+                "evidence. Change it to test something new, or use the rows you "
+                "already have",
+            )
+
         outcome = self._execute(sql)
         rejected = isinstance(outcome, ToolError) and outcome.kind == "rejected"
         if not rejected:
             self.queries_used += 1
+            self._executed_sql.add(normalized)
 
         if isinstance(outcome, ToolError):
             self.failures += 1
@@ -239,6 +259,11 @@ class Toolset:
 
         Every finite number that appears in a result row, keyed by query id, so a
         claim's numbers can be checked against the rows that produced them.
+
+        PostgreSQL returns ``NUMERIC``/``DECIMAL`` columns as
+        ``decimal.Decimal``, which is not a subclass of ``int`` or ``float``.
+        Decimal values are converted to float here; without this, a Postgres
+        investigation would have no numeric evidence at all.
         """
         index: dict[str, list[float]] = {}
         for query_id, result in self._results.items():
@@ -247,10 +272,21 @@ class Toolset:
                 for value in row:
                     if isinstance(value, bool):
                         continue
-                    if isinstance(value, (int, float)) and math.isfinite(float(value)):
-                        values.append(float(value))
+                    if not isinstance(value, (int, float, Decimal)):
+                        continue
+                    try:
+                        number = float(value)
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+                    if math.isfinite(number):
+                        values.append(number)
             index[query_id] = tuple(values)
         return index
+
+
+def _normalise_sql(sql: str) -> str:
+    """A statement's identity: ignore case, whitespace, and a trailing semicolon."""
+    return " ".join(sql.strip().rstrip(";").split()).lower()
 
 
 def _as_outcome(result: str | ToolError) -> ToolOutcome:
@@ -259,14 +295,16 @@ def _as_outcome(result: str | ToolError) -> ToolOutcome:
     return ToolOutcome(text=result, ok=True)
 
 
-def _build_specs(settings: Settings) -> tuple[ToolSpec, ...]:
+def _build_specs(settings: Settings, dialect: str = "") -> tuple[ToolSpec, ...]:
+    label = dialect_label(dialect)
+    dialect_clause = f" {label}" if dialect else ""
     return (
         ToolSpec(
             name=EXECUTE_SQL,
             description=(
-                "Run exactly one read-only SELECT and return its rows. Writes, DDL, "
-                "PRAGMA, ATTACH, and multiple statements are refused before "
-                f"execution. At most {settings.max_rows} rows; the statement is "
+                f"Run exactly one read-only{dialect_clause} SELECT and return its rows. "
+                "Writes, DDL, PRAGMA, ATTACH, and multiple statements are refused "
+                f"before execution. At most {settings.max_rows} rows; the statement is "
                 f"cancelled after {settings.statement_timeout_ms} ms. On failure the "
                 "message carries an error_id for get_query_error_details. A zero-row "
                 "result is a valid finding."

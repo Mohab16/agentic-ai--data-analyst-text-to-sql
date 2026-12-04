@@ -43,6 +43,9 @@ class SchemaSnapshot:
     backend: str
     as_of: str
     tables: tuple[TableInfo, ...]
+    # The SQL dialect the backend actually runs, e.g. "sqlite" or "postgres".
+    # Carried here so the prompt can name it instead of letting the model guess.
+    dialect: str = ""
     data_span: tuple[str, str] | None = None
     notes: tuple[str, ...] = ()
 

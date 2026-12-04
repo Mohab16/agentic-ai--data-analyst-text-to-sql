@@ -29,6 +29,24 @@ def is_slug(value: str) -> bool:
     return bool(_SLUG_PATTERN.match(value))
 
 
+def slugify(value: object) -> str:
+    """Best-effort conversion of a model-supplied label into a slug.
+
+    Used for ``numbers`` keys, where the label is cosmetic: "Return Rate
+    (2025-10)" becomes "return_rate_2025_10". Returns "" when nothing usable
+    remains, so the caller can drop just that label instead of rejecting the
+    whole reply and paying for a repair turn.
+    """
+    if not isinstance(value, str):
+        return ""
+    text = re.sub(r"[^a-z0-9]+", "_", value.strip().lower()).strip("_")
+    if not text:
+        return ""
+    if not text[0].isalpha():
+        text = "n_" + text
+    return text
+
+
 def mask_dsn(dsn: str | None) -> str | None:
     """Mask sensitive parts of a database connection string.
     

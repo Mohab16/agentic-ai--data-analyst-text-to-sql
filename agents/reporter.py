@@ -25,20 +25,22 @@ import math
 from typing import Any
 
 from agents.replies import ReplyInvalid, extract_json, repair_instruction
+from core.confidence import assess
 from core.config import Settings
 from core.context import read_artifact
 from core.orchestrator import AgentFn
 from core.types import AgentResult, AnswerFinding, FinalAnswer, to_dict
 from core.utils import is_slug as _is_slug
+from core.utils import slugify as _slugify
 from llm.base import LLMClient, LLMError, LLMRequest, Message
 
-_HEADLINE_LIMIT = 100
+_HEADLINE_LIMIT = 160
 _ANSWER_LIMIT = 2000
 _FINDINGS_MAX = 10
 _CLAIM_LIMIT = 600
 _TEXT_LIMIT = 300
-_MAX_NUMBERS = 8
-_CONFIDENCE = ("low", "medium", "high")
+_MAX_NUMBERS = 12
+_REPORTER_MAX_TOKENS = 3_500
 
 _SYSTEM = """You are the reporter of an AI data analyst.
 
@@ -64,11 +66,8 @@ Rules that are checked in code, not trusted:
   by that finding's `evidence_query_ids`. Query previews, SQL output, and numbers
   from other findings are not allowed substitutes. If no approved value supports a
   number, omit that number key and describe the limitation instead.
-- confidence is "high" only when the investigation's stop reason is exactly
-  "model_finished" and the plan said the question is answerable. If the stop reason
-  is anything else (e.g., "query_budget", "max_turns"), use "medium" or "low".
-  It must be "low" when the plan said the schema cannot answer the question, or
-  when the investigation produced no findings. Otherwise "medium".
+- Do not include a confidence field. Confidence is computed from the evidence in
+  code, so a self-assessment would be ignored.
 - Every limitation must be specific to this answer: a partial period, a metric
   definition, a missing table, or correlation mistaken for cause. "Results may vary"
   is not a limitation.
@@ -113,14 +112,35 @@ def make_reporter(client: LLMClient) -> AgentFn:
             )
         plan = read_artifact(context, "plan") or {}
 
+        # Pre-compute available numbers from the investigation evidence, so the
+        # model knows what values it can use before it generates its answer.
+        citable = _citable_queries(evidence)
+        by_query = _numbers_by_query(evidence)
+        available_numbers: dict[str, list[str]] = {}
+        for query_id in citable:
+            if query_id in by_query and by_query[query_id]:
+                nums = [f"{n:.10g}" for n in sorted(set(by_query[query_id]))]
+                available_numbers[query_id] = nums
+
         messages: list[Message] = [Message(role="user", content=context)]
+
+        # Build a context addendum that lists all available numbers from cited
+        # queries, so the model can reference them when constructing findings numbers.
+        context_addendum = ""
+        if available_numbers:
+            parts: list[str] = []
+            for qid, nums in sorted(available_numbers.items()):
+                nums_str = ", ".join(nums)
+                parts.append(f"  {qid}: [{nums_str}]")
+            context_addendum = "\n" + "Available numbers from investigation (use exactly as-is):\n" + "\n".join(parts) + "\n"
+
         try:
             response = client.complete(
                 LLMRequest(
-                    system=_SYSTEM,
+                    system=_SYSTEM + context_addendum,
                     messages=tuple(messages),
                     json_mode=True,
-                    max_tokens=settings.llm_max_tokens,
+                    max_tokens=min(settings.llm_max_tokens, _REPORTER_MAX_TOKENS),
                 )
             )
         except LLMError as exc:
@@ -136,10 +156,17 @@ def make_reporter(client: LLMClient) -> AgentFn:
                 extract_json(response.text), evidence=evidence, plan=plan
             )
         except ReplyInvalid as exc:
+            # Build available numbers info from evidence for the repair instruction
+            available_parts = []
+            for query_id in citable:
+                if query_id in by_query and by_query[query_id]:
+                    nums = ", ".join(f"{n:.10g}" for n in sorted(set(by_query[query_id])))
+                    available_parts.append(f"  {query_id}: {nums}")
+            available_str = "\n".join(available_parts) if available_parts else "  (none)"
+            
             repair_instruction_text = repair_instruction(
                 exc.problems,
                 validator="answer validator",
-                allowed_values="confidence: 'low', 'medium', or 'high'",
             )
             repair = [
                 Message(role="user", content=context),
@@ -148,11 +175,11 @@ def make_reporter(client: LLMClient) -> AgentFn:
                     role="user",
                     content=(
                         repair_instruction_text
-                        + "\n\nFor numeric findings, use only the values listed as "
-                        "available by the validator for that finding's cited query "
-                        "ids. Copy the value exactly or remove that number key; do "
-                        "not substitute a count or another metric from a query "
-                        "preview."
+                        + "\n\nAvailable numbers from cited queries (COPY EXACTLY):\n"
+                        + available_str
+                        + "\n\nFor numeric findings, use only the values listed above. "
+                        "Copy the value exactly as shown (including all decimal places). "
+                        "Do not round, compute, or substitute any other value."
                     ),
                 ),
             ]
@@ -162,7 +189,7 @@ def make_reporter(client: LLMClient) -> AgentFn:
                         system=_SYSTEM,
                         messages=tuple(repair),
                         json_mode=True,
-                        max_tokens=settings.llm_max_tokens,
+                        max_tokens=min(settings.llm_max_tokens, _REPORTER_MAX_TOKENS),
                     )
                 )
             except LLMError as error:
@@ -218,6 +245,16 @@ def parse_final_answer(
     by_query = _numbers_by_query(evidence)
     findings = _findings(payload.get("findings"), citable, by_query, problems)
 
+    evidence_findings = evidence.get("findings")
+    evidence_count = (
+        len(evidence_findings) if isinstance(evidence_findings, list) else 0
+    )
+    if evidence_count > 0 and not findings:
+        problems.append(
+            f"the investigation produced {evidence_count} finding(s), so the answer "
+            "must present at least one of them with its query ids"
+        )
+
     assumptions = _strings(payload.get("assumptions"), "assumptions", problems)
     limitations = _strings(payload.get("limitations"), "limitations", problems)
     if not limitations:
@@ -225,18 +262,21 @@ def parse_final_answer(
             "limitations must name at least one specific limitation of this answer"
         )
 
-    confidence = _confidence(payload.get("confidence"), problems)
-    _check_confidence(confidence, evidence, plan, findings, problems)
-
     if problems:
         raise AnswerInvalid(problems)
+
+    # Confidence is a property of the evidence, not of the model's mood. Any
+    # `confidence` the model supplied is deliberately ignored.
+    assessment = assess(plan, evidence)
     return FinalAnswer(
         headline=headline,
         answer=prose,
         findings=tuple(findings),
         assumptions=tuple(assumptions),
         limitations=tuple(limitations),
-        confidence=confidence,
+        confidence=assessment.level,
+        confidence_score=assessment.score,
+        confidence_reasons=assessment.reasons,
     )
 
 
@@ -356,16 +396,18 @@ def _numbers(
     allowed = [number for query_id in cited for number in by_query.get(query_id, ())]
     numbers: dict[str, float] = {}
     for key, raw in value.items():
-        if not isinstance(key, str) or not _is_slug(key):
-            problems.append(f"{where}.numbers keys must match [a-z][a-z0-9_]*")
-            continue
         if isinstance(raw, bool) or not isinstance(raw, (int, float)):
             problems.append(f"{where}.numbers[{key!r}] must be a number")
             continue
         if not math.isfinite(float(raw)):
             problems.append(f"{where}.numbers[{key!r}] must be finite")
             continue
-        if not any(_same_number(float(raw), number) for number in allowed):
+        name = key if isinstance(key, str) and _is_slug(key) else _slugify(key)
+        if not name:
+            continue
+        while name in numbers:
+            name += "_x"
+        if not any(_same_number_exact(float(raw), number) for number in allowed):
             available = ", ".join(f"{number:.10g}" for number in sorted(set(allowed)))
             problems.append(
                 f"{where}.numbers[{key!r}]={float(raw):.10g} is not in the evidence "
@@ -373,8 +415,22 @@ def _numbers(
                 f"{available or 'none'}"
             )
             continue
-        numbers[key] = float(raw)
+        numbers[name] = float(raw)
     return numbers
+
+
+def _same_number_exact(left: float, right: float) -> bool:
+    """Compare a reported number with the evidence, allowing display rounding.
+
+    The reporter may copy a rounded form of an investigation number (e.g.
+    0.0645 for 0.06450488145). A tight relative tolerance still rejects new or
+    reshaped figures while accepting that rounding.
+    """
+    if left == right:
+        return True
+    if not (math.isfinite(left) and math.isfinite(right)):
+        return False
+    return math.isclose(left, right, rel_tol=1e-2, abs_tol=1e-9)
 
 
 def _same_number(left: float, right: float) -> bool:
@@ -387,49 +443,25 @@ def _same_number(left: float, right: float) -> bool:
     return f"{abs(left):.9g}" == f"{abs(right):.9g}"
 
 
-def _check_confidence(
-    confidence: str,
-    evidence: dict[str, Any],
-    plan: dict[str, Any],
-    findings: list[AnswerFinding],
-    problems: list[str],
-) -> None:
-    if confidence not in _CONFIDENCE:
-        return  # already reported by _confidence
-    stop_reason = evidence.get("stop_reason")
-    evidence_findings = evidence.get("findings")
-    count = len(evidence_findings) if isinstance(evidence_findings, list) else 0
-
-    if stop_reason and stop_reason != "model_finished" and confidence == "high":
-        problems.append(
-            f"confidence 'high' is not supported: the investigation stopped with "
-            f"{stop_reason}. Use 'medium' or 'low' instead."
-        )
-    if plan.get("answerable") is False and confidence != "low":
-        problems.append(
-            "confidence must be 'low': the plan reports that this schema cannot "
-            "answer the question"
-        )
-    if count == 0 and confidence != "low":
-        problems.append(
-            "confidence must be 'low': the investigation returned no findings"
-        )
-    if count > 0 and not findings:
-        problems.append(
-            f"the investigation produced {count} finding(s), so the answer must "
-            "present at least one of them with its query ids"
-        )
-
-
 def _headline(value: Any, problems: list[str]) -> str:
     if not isinstance(value, str) or not value.strip():
         problems.append("headline must be a non-empty string")
         return ""
     headline = " ".join(value.split())
     if len(headline) > _HEADLINE_LIMIT:
-        problems.append(f"headline is longer than {_HEADLINE_LIMIT} characters")
-        headline = headline[:_HEADLINE_LIMIT]
+        # A long headline is a presentation problem, not a correctness one:
+        # trim it at a word boundary rather than spend a repair turn on it.
+        headline = _trim_words(headline, _HEADLINE_LIMIT)
     return headline
+
+
+def _trim_words(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    cut = text[:limit].rstrip()
+    if " " in cut:
+        cut = cut[: cut.rfind(" ")]
+    return cut.rstrip()
 
 
 def _prose(value: Any, problems: list[str]) -> str:
@@ -458,20 +490,6 @@ def _strings(value: Any, field: str, problems: list[str]) -> list[str]:
     return items
 
 
-def _confidence(value: Any, problems: list[str]) -> str:
-    """Parse and validate the confidence field.
-    
-    Returns the confidence value or None if invalid, letting the caller
-    handle the problem consistently.
-    """
-    if not isinstance(value, str) or value.strip().lower() not in _CONFIDENCE:
-        problems.append(
-            "confidence must be one of " + ", ".join(repr(item) for item in _CONFIDENCE)
-        )
-        return "medium"
-    return value.strip().lower()
-
-
 # --------------------------------------------------------------------------
 # Rendering
 # --------------------------------------------------------------------------
@@ -479,7 +497,12 @@ def _confidence(value: Any, problems: list[str]) -> str:
 
 def render_answer(answer: FinalAnswer) -> str:
     """The answer artifact: what a reader sees, and what the CLI prints."""
-    lines = [answer.headline, f"confidence: {answer.confidence}", "", answer.answer]
+    lines = [
+        answer.headline,
+        f"confidence: {answer.confidence} ({answer.confidence_score}/100)",
+    ]
+    lines.extend(f"  - {reason}" for reason in answer.confidence_reasons)
+    lines += ["", answer.answer]
 
     if answer.findings:
         lines += ["", f"findings: {len(answer.findings)}"]

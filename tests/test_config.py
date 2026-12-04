@@ -102,7 +102,8 @@ def test_reference_date_parses_iso(env: dict[str, str]) -> None:
 
 
 def test_reference_date_defaults_to_today(env: dict[str, str]) -> None:
-    assert Settings.from_env(env).reference_date == date.today()
+    without_reference = {key: value for key, value in env.items() if key != "REFERENCE_DATE"}
+    assert Settings.from_env(without_reference).reference_date == date.today()
 
 
 @pytest.mark.parametrize("raw", ["1", "true", "YES", "on"])
